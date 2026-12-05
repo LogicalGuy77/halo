@@ -51,10 +51,14 @@ class TestPhase1Harness(unittest.TestCase):
             self.assertFalse(ok, f"Expected rejection for: {bad}")
 
         self.assertTrue(
-            validate_command("ls -la /workspace/repo/ && cat /workspace/repo/README* 2>/dev/null | head -50", permissive=True)[0]
+            validate_command(
+                "ls -la /workspace/repo/ && cat /workspace/repo/README* 2>/dev/null | head -50", permissive=True
+            )[0]
         )
         self.assertTrue(
-            validate_command("cat /workspace/repo/pkg/git/gogit.go && find /workspace/repo -not -path '*/.git*'", permissive=True)[0]
+            validate_command(
+                "cat /workspace/repo/pkg/git/gogit.go && find /workspace/repo -not -path '*/.git*'", permissive=True
+            )[0]
         )
         for bad_permissive in (
             "python3 -c 'print(1)'",
@@ -169,7 +173,10 @@ class TestPhase1Harness(unittest.TestCase):
                                 {
                                     "id": "call_1",
                                     "type": "function",
-                                    "function": {"name": "terminal", "arguments": '{"command": "grep -rn verify src/"}'},
+                                    "function": {
+                                        "name": "terminal",
+                                        "arguments": '{"command": "grep -rn verify src/"}',
+                                    },
                                 }
                             ],
                         }

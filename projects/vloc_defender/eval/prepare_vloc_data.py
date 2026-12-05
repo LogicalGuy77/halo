@@ -7,6 +7,7 @@ import posixpath
 import random
 import re
 import stat
+import sys
 import time
 import zipfile
 from collections import defaultdict
@@ -151,11 +152,7 @@ def select_stratified_subset(
     seed: int = 42,
     max_zip_kb: int | None = None,
 ) -> list[dict[str, str]]:
-    pool = [
-        row
-        for row in rows
-        if (max_zip_kb is None or int(row.get("vulnerable_zip_kb") or 0) <= max_zip_kb)
-    ]
+    pool = [row for row in rows if (max_zip_kb is None or int(row.get("vulnerable_zip_kb") or 0) <= max_zip_kb)]
     if n <= 0 or n >= len(pool):
         return list(pool)
 
@@ -207,9 +204,14 @@ def fetch_and_verify_entry(row: dict[str, str], zips_dir: Path, resume: bool = T
     exp_pre = row["vulnerable_content_md5"]
     exp_post = row["merge_content_md5"]
 
-    if resume and dst_pre.exists() and dst_post.exists():
-        if content_hash_from_zip(dst_pre) == exp_pre and content_hash_from_zip(dst_post) == exp_post:
-            return alpha_id, "skip", ""
+    if (
+        resume
+        and dst_pre.exists()
+        and dst_post.exists()
+        and content_hash_from_zip(dst_pre) == exp_pre
+        and content_hash_from_zip(dst_post) == exp_post
+    ):
+        return alpha_id, "skip", ""
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     if is_deleted_repo(row):
@@ -279,8 +281,7 @@ def main() -> None:
     failures: list[tuple[str, str]] = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = {
-            pool.submit(fetch_and_verify_entry, row, zips_dir, not args.no_resume): row["alpha_id"]
-            for row in selected
+            pool.submit(fetch_and_verify_entry, row, zips_dir, not args.no_resume): row["alpha_id"] for row in selected
         }
         for fut in tqdm(as_completed(futures), total=len(futures), desc="VLoc Fetch+Verify"):
             aid = futures[fut]
@@ -304,7 +305,7 @@ def main() -> None:
         "manifest": str(subset_manifest),
         "zips_dir": str(zips_dir),
     }
-    print(json.dumps(summary, indent=2))
+    sys.stdout.write(str(json.dumps(summary, indent=2)) + "\n")
     if failures:
         raise SystemExit(1)
 

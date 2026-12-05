@@ -36,7 +36,11 @@ TOOLS_SCHEMA = [
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "The shell command to run"},
-                    "max_chars": {"type": "integer", "description": "Max output chars (default 2000)", "default": 2000},
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Max output chars (default 2000)",
+                        "default": 2000,
+                    },
                 },
                 "required": ["command"],
             },

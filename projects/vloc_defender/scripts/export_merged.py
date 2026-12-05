@@ -1,4 +1,5 @@
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -58,8 +59,6 @@ def export_streaming_merged(
 
 
 def main() -> None:
-    import json
-
     parser = argparse.ArgumentParser()
     parser.add_argument("--adapter-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -75,7 +74,7 @@ def main() -> None:
         base_dir=args.base_dir,
         halo_root=args.halo_root,
     )
-    print(json.dumps(result, indent=2))
+    sys.stdout.write(str(json.dumps(result, indent=2)) + "\n")
 
 
 if __name__ == "__main__":

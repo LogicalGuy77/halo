@@ -1,11 +1,15 @@
 import json
-import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import modal
+import requests
+
+from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, build_user_prompt
+from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient
+from projects.vloc_defender.scripts.export_merged import export_streaming_merged
 
 _PARENTS = Path(__file__).resolve().parents
 VLOC_PKG = _PARENTS[1] if len(_PARENTS) > 1 and (_PARENTS[1] / "env").is_dir() else Path("/app/projects/vloc_defender")
@@ -100,19 +104,20 @@ def _start_vllm(
             ]
         )
 
-    log_file = open(log_path, "w", encoding="utf-8")
-    return subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
+    with open(log_path, "w", encoding="utf-8") as log_file:
+        return subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
 
 
-def _wait_for_vllm(proc: subprocess.Popen, port: int = 8000, timeout_s: int = 720, log_path: str = "/tmp/vllm.log") -> None:
-    import requests
-
+def _wait_for_vllm(
+    proc: subprocess.Popen, port: int = 8000, timeout_s: int = 720, log_path: str = "/tmp/vllm.log"
+) -> None:
     deadline = time.time() + timeout_s
     health_url = f"http://127.0.0.1:{port}/health"
     while time.time() < deadline:
         if proc.poll() is not None:
             full_log = Path(log_path).read_text(encoding="utf-8", errors="replace")
-            print(full_log[-25000:], flush=True)
+            sys.stdout.write(str(full_log[-25000:]) + "\n")
+            sys.stdout.flush()
             raise RuntimeError(f"vLLM exited with code {proc.returncode}; see stdout log above")
         try:
             if requests.get(health_url, timeout=5).status_code == 200:
@@ -121,20 +126,21 @@ def _wait_for_vllm(proc: subprocess.Popen, port: int = 8000, timeout_s: int = 72
             pass
         time.sleep(3)
     full_log = Path(log_path).read_text(encoding="utf-8", errors="replace")
-    print(full_log[-25000:], flush=True)
+    sys.stdout.write(str(full_log[-25000:]) + "\n")
+    sys.stdout.flush()
     raise TimeoutError(f"vLLM did not become healthy in {timeout_s}s")
 
 
 def _send_tool_probe(model_name: str, port: int = 8000) -> dict:
-    from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, build_user_prompt
-    from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient
-
     client = OpenAIVLLMClient(f"http://127.0.0.1:{port}/v1", model_name, temperature=0.3, max_tokens=1024, seed=42)
     t0 = time.perf_counter()
     msg, calls, stats = client.generate(
         [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": build_user_prompt(["CWE-22: Improper Limitation of a Pathname to a Restricted Directory"])},
+            {
+                "role": "user",
+                "content": build_user_prompt(["CWE-22: Improper Limitation of a Pathname to a Restricted Directory"]),
+            },
         ]
     )
     return {
@@ -165,8 +171,6 @@ def probe_vllm_model(model_path: str = BASE_MODEL, use_dspark: bool = True) -> d
 
 @app.function(image=halo_image, volumes={"/mnt/halo": volume}, secrets=[hf_secret], timeout=15 * 60)
 def export_adapter(adapter_dir: str, output_dir: str, base_model: str = BASE_MODEL) -> dict:
-    from projects.vloc_defender.scripts.export_merged import export_streaming_merged
-
     result = export_streaming_merged(Path(adapter_dir), Path(output_dir), base_model=base_model)
     volume.commit()
     return result
@@ -262,11 +266,13 @@ def main(
     reasoning_effort: str = "",
 ) -> None:
     if action == "probe":
-        print(json.dumps(probe_vllm_model.remote(model_path=model_path), indent=2))
+        sys.stdout.write(str(json.dumps(probe_vllm_model.remote(model_path=model_path), indent=2)) + "\n")
     elif action == "export":
         if not adapter_dir or not output_dir:
             raise SystemExit("--adapter-dir and --output-dir are required for export")
-        print(json.dumps(export_adapter.remote(adapter_dir=adapter_dir, output_dir=output_dir), indent=2))
+        sys.stdout.write(
+            str(json.dumps(export_adapter.remote(adapter_dir=adapter_dir, output_dir=output_dir), indent=2)) + "\n"
+        )
     elif action == "smoke-eval":
         result = run_smoke_eval.remote(
             model_path=model_path,
@@ -277,6 +283,6 @@ def main(
             max_chars=max_chars,
             reasoning_effort=reasoning_effort,
         )
-        print(json.dumps(result, indent=2))
+        sys.stdout.write(str(json.dumps(result, indent=2)) + "\n")
     else:
         raise SystemExit(f"Unknown action: {action}")
