@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import statistics
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -13,7 +14,9 @@ from tqdm import tqdm
 
 from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, TOOLS_SCHEMA, RepoSandbox, build_user_prompt
 from projects.vloc_defender.env.scoring import (
+    PROBE_B_BASELINE,
     aggregate_scores,
+    exact_paired_mcnemar,
     extract_inspected_source_files,
     filter_ground_truth,
     harmonic_mean,
@@ -122,6 +125,8 @@ def run_episode(
     zip_path: Path,
     cwe_descriptions: list[str],
     *,
+    system_prompt: str = SYSTEM_PROMPT,
+    custom_user_prompt: str | None = None,
     max_turns: int = 20,
     max_terminal_calls: int = 15,
     max_chars: int = 2000,
@@ -129,9 +134,9 @@ def run_episode(
     permissive: bool = True,
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    user_prompt = build_user_prompt(cwe_descriptions)
+    user_prompt = custom_user_prompt or build_user_prompt(cwe_descriptions)
     conv: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -302,7 +307,7 @@ def _evaluate_one(
     trace = episode.pop("trace")
 
     if phase == "a":
-        scores = score_phase_a(
+        scores: dict[str, Any] = score_phase_a(
             episode["submitted_files"],
             ground_truth,
             episode["submitted_nothing"],
@@ -319,7 +324,6 @@ def _evaluate_one(
 
     record = {
         "alpha_id": alpha_id,
-        "repo_full_name": row.get("repo_full_name", ""),
         "ecosystem": row.get("ecosystem", ""),
         "phase": phase,
         "ground_truth_files": ground_truth,
@@ -336,16 +340,16 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--zips-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--api-base", type=str, default=os.environ.get("VLLM_SERVER_URL", "http://localhost:8000/v1"))
-    parser.add_argument("--model", type=str, required=True)
+    parser.add_argument("--compare-dir", type=Path, default=None)
+    parser.add_argument("--api-base", type=str, default=os.environ.get("VLLM_SERVER_URL", "http://127.0.0.1:8000/v1"))
+    parser.add_argument("--model", type=str, default="thinkingmachines/Inkling-2-Mini")
     parser.add_argument("--api-key", type=str, default=os.environ.get("VLLM_API_KEY"))
-    parser.add_argument("--phases", choices=("a", "b", "ab"), default="ab")
-    parser.add_argument("--n-limit", type=int, default=0)
+    parser.add_argument("--phases", type=str, default="ab", choices=("a", "b", "ab"))
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--temperature", type=float, default=0.3)
-    parser.add_argument("--frequency-penalty", type=float, default=0.3)
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--frequency-penalty", type=float, default=0.3)
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--max-terminal-calls", type=int, default=15)
     parser.add_argument("--max-chars", type=int, default=2000)
@@ -358,8 +362,6 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with open(args.manifest, encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
-    if args.n_limit > 0:
-        rows = rows[: args.n_limit]
 
     client = OpenAIVLLMClient(
         args.api_base,
@@ -382,6 +384,7 @@ def main() -> None:
         "permissive_bwrap": not args.strict_commands,
         "n_tasks": len(rows),
         "max_chars": args.max_chars,
+        "probe_b_baseline_anchor": PROBE_B_BASELINE,
         "phases": {},
     }
 
@@ -425,25 +428,46 @@ def main() -> None:
         comp_toks = [r["total_completion_tokens"] for r in graded]
         term_calls = [r["n_terminal_calls"] for r in graded]
         total_term = sum(term_calls)
-        total_rej = sum(r.get("n_rejected_calls", 0) for r in graded)
-        summary["phases"][phase] = {
+        total_rej = sum(r["n_rejected_calls"] for r in graded)
+
+        phase_summary: dict[str, Any] = {
             **agg,
             "coverage": coverage,
             "api_errors": errors,
             "mean_terminal_calls": round(statistics.mean(term_calls), 2) if term_calls else 0.0,
-            "mean_terminal_calls_solved": (
-                round(statistics.mean(r["n_terminal_calls"] for r in solved), 2) if solved else 0.0
-            ),
-            "mean_completion_tokens_solved": (
-                round(statistics.mean(r["total_completion_tokens"] for r in solved), 1) if solved else 0.0
-            ),
-            "tool_rejection_rate": round(total_rej / total_term, 4) if total_term else 0.0,
-            "prompt_tokens_p50": _quantile(prompt_toks, 0.50),
-            "prompt_tokens_p95": _quantile(prompt_toks, 0.95),
-            "prompt_tokens_max": max(prompt_toks) if prompt_toks else 0,
-            "completion_tokens_p50": _quantile(comp_toks, 0.50),
-            "completion_tokens_p95": _quantile(comp_toks, 0.95),
+            "mean_terminal_calls_solved": round(statistics.mean(r["n_terminal_calls"] for r in solved), 2)
+            if solved
+            else 0.0,
+            "mean_completion_tokens": round(statistics.mean(comp_toks), 1) if comp_toks else 0.0,
+            "mean_completion_tokens_solved": round(statistics.mean(r["total_completion_tokens"] for r in solved), 1)
+            if solved
+            else 0.0,
+            "p95_prompt_tokens": _quantile(prompt_toks, 0.95),
+            "rejected_call_rate": round(total_rej / total_term, 4) if total_term > 0 else 0.0,
+            "exhaustion_rate": round(sum(1 for r in graded if not r["finished"]) / len(graded), 4) if graded else 0.0,
         }
+
+        if args.compare_dir and args.compare_dir.is_dir():
+            by_id = {r["alpha_id"]: r for r in graded}
+            base_pass: list[bool] = []
+            cand_pass: list[bool] = []
+            for aid, rec in sorted(by_id.items()):
+                ref_file = args.compare_dir / f"{aid}_phase_{phase}.json"
+                if not ref_file.is_file():
+                    continue
+                ref = json.loads(ref_file.read_text(encoding="utf-8"))
+                if ref.get("api_error"):
+                    continue
+                if phase == "a":
+                    base_pass.append(float(ref.get("file_f1", 0.0)) >= 0.8)
+                    cand_pass.append(float(rec.get("file_f1", 0.0)) >= 0.8)
+                else:
+                    base_pass.append(bool(ref.get("true_negative")))
+                    cand_pass.append(bool(rec.get("true_negative")))
+            if base_pass:
+                phase_summary["paired_mcnemar"] = exact_paired_mcnemar(base_pass, cand_pass)
+
+        summary["phases"][phase] = phase_summary
 
     total_elapsed = round(time.perf_counter() - wall_start, 2)
     completed_episodes = sum(p.get("n_entries", 0) + p.get("api_errors", 0) for p in summary["phases"].values())
@@ -451,15 +475,17 @@ def main() -> None:
     summary["stopped_early_wall_limit"] = stopped_early
     summary["episodes_per_min"] = round(completed_episodes / (total_elapsed / 60.0), 2) if total_elapsed > 0 else 0.0
     if "a" in summary["phases"] and "b" in summary["phases"]:
-        f1 = summary["phases"]["a"].get("mean_file_f1", 0.0)
-        summary["f1_tnr_harmonic_mean"] = harmonic_mean(f1, summary["phases"]["b"].get("true_negative_rate", 0.0))
-        summary["f1_verified_tnr_harmonic_mean"] = harmonic_mean(
-            f1, summary["phases"]["b"].get("verified_true_negative_rate", 0.0)
-        )
+        f1 = float(summary["phases"]["a"].get("mean_file_f1", 0.0))
+        tnr = float(summary["phases"]["b"].get("true_negative_rate", 0.0))
+        vtnr = float(summary["phases"]["b"].get("verified_true_negative_rate", 0.0))
+        hm = harmonic_mean(f1, tnr)
+        summary["f1_tnr_harmonic_mean"] = hm
+        summary["f1_verified_tnr_harmonic_mean"] = harmonic_mean(f1, vtnr)
+        summary["lift_over_probe_b_hm"] = round(hm - PROBE_B_BASELINE["harmonic_mean"], 4)
 
-    agg_path = args.output_dir / "aggregate.json"
-    agg_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(json.dumps(summary, indent=2))
+    out_agg = args.output_dir / "aggregate.json"
+    out_agg.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    sys.stdout.write(str(json.dumps(summary, indent=2)) + "\n")
 
 
 if __name__ == "__main__":
