@@ -49,8 +49,9 @@ def _ensure_split_dataset(split_name: str, dataset_repo: str = DATASET_REPO) -> 
     for sub in ("hf", "cache/flashinfer", "cache/triton", "cache/vllm", "tmp"):
         (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
 
-    split_dir = Path(f"/mnt/halo/{split_name}")
+    split_dir = Path(f"/tmp/{split_name}")
     split_dir.mkdir(parents=True, exist_ok=True)
+    hf_dl_cache = f"/tmp/hf_ds_{split_name}"
     token = os.environ.get("HF_TOKEN") or None
 
     meta_files = ("manifest.csv", "interleaved_tasks.jsonl") if split_name == "phase2_train" else ("manifest.csv",)
@@ -60,7 +61,7 @@ def _ensure_split_dataset(split_name: str, dataset_repo: str = DATASET_REPO) -> 
             f"{split_name}/{fname}",
             repo_type="dataset",
             token=token,
-            cache_dir="/mnt/halo/hf/datasets",
+            cache_dir=hf_dl_cache,
         )
         (split_dir / fname).write_bytes(Path(local_p).read_bytes())
 
@@ -76,12 +77,11 @@ def _ensure_split_dataset(split_name: str, dataset_repo: str = DATASET_REPO) -> 
             f"{split_name}/zips_bundle.tar",
             repo_type="dataset",
             token=token,
-            cache_dir="/mnt/halo/hf/datasets",
+            cache_dir=hf_dl_cache,
         )
         with tarfile.open(tar_local, "r") as tf:
             tf.extractall(path=split_dir)
         stamp_path.write_text(manifest_sha, encoding="utf-8")
-        volume.commit()
 
     return split_dir, manifest_sha
 
