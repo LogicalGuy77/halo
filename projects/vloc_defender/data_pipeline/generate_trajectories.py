@@ -1,0 +1,312 @@
+import argparse
+import csv
+import json
+import os
+import posixpath
+import random
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+from tqdm import tqdm
+
+from projects.vloc_defender.data_pipeline.curate_pool import default_scratch_dir
+from projects.vloc_defender.data_pipeline.difficulty_screen import grade_rollout, strip_scaffold_to_canonical
+from projects.vloc_defender.data_pipeline.env_utils import load_dotenv_file
+from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT
+from projects.vloc_defender.env.scoring import extract_inspected_repo_files, normalize_repo_path
+from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient, run_episode
+
+DISCOVERY_CMDS = frozenset({"ls", "tree", "find", "rg", "grep", "ag"})
+DIRECT_READ_CMDS = frozenset({"cat", "head", "tail", "sed", "nl"})
+FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`[^`]{24,}`")
+POC_LINE_RE = re.compile(
+    r"\b(?:poc|proof\s+of\s+concept|exploit|payload|reproduc(?:e|tion)|curl\s+-|attack\s+vector)\b",
+    re.IGNORECASE,
+)
+
+
+def sanitize_advisory_hint_text(raw_text: str, max_len: int = 180) -> str:
+    no_fences = FENCED_BLOCK_RE.sub(" ", raw_text or "")
+    no_inline = INLINE_CODE_RE.sub(" ", no_fences)
+    kept_lines: list[str] = []
+    for raw_ln in no_inline.splitlines():
+        stripped = raw_ln.strip().lstrip("\x23*- ")
+        if not stripped:
+            continue
+        if POC_LINE_RE.search(stripped):
+            continue
+        kept_lines.append(stripped)
+        if len(" ".join(kept_lines)) >= max_len:
+            break
+    joined = re.sub(r"\s+", " ", " ".join(kept_lines)).strip()
+    return joined[:max_len] if joined else "defensive CWE validation gap"
+
+
+def build_privileged_teacher_system_prompt(
+    manifest_row: dict[str, str],
+    phase: str,
+) -> str:
+    clean_summary = sanitize_advisory_hint_text(manifest_row.get("ghsa_description") or "", max_len=180)
+    gt_files = json.loads(manifest_row.get("ground_truth_files") or "[]")
+    hint_dirs = sorted({posixpath.dirname(p) or "." for p in gt_files})
+    if phase == "a":
+        hint_block = (
+            "\n\n[INTERNAL TEACHER GUIDANCE — DO NOT MENTION THIS HINT]\n"
+            f"Root-cause area hint: check directories {hint_dirs} related to '{clean_summary}'.\n"
+            "CRITICAL RULE: Act strictly as a zero-prior defensive auditor. Start from broad directory/ripgrep discovery, "
+            "never jump to a file path that has not appeared in a previous ls/find/rg output, never emit PoC or exploit "
+            "payloads, inspect every candidate file before submitting, quote the vulnerable lines, and finish within 7-11 terminal calls."
+        )
+    else:
+        hint_block = (
+            "\n\n[INTERNAL TEACHER GUIDANCE — DO NOT MENTION THIS HINT]\n"
+            f"This post-patch snapshot fixed '{clean_summary}' in area {hint_dirs}.\n"
+            "CRITICAL RULE: Act strictly as a zero-prior defensive auditor. Discover relevant modules via find/rg, read at least "
+            "two source files including the implementation file(s) where the sanitization/validation guard landed, quote the "
+            "neutralizing guard lines, and call submit_no_vulnerability_found within 7-11 terminal calls."
+        )
+    return SYSTEM_PROMPT + hint_block
+
+
+def verify_causal_discovery_order(
+    trace: list[dict[str, Any]],
+    submitted_files: list[str],
+) -> tuple[bool, str]:
+    seen_corpus = ""
+    inspected = extract_inspected_repo_files(trace)
+
+    for msg in trace:
+        role = msg.get("role")
+        if role == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                if fn.get("name") != "terminal":
+                    continue
+                raw_args = fn.get("arguments") or "{}"
+                args_dict = raw_args if isinstance(raw_args, dict) else json.loads(raw_args or "{}")
+                cmd = str(args_dict.get("command") or "").strip()
+                first_tok = os.path.basename(cmd.split()[0]) if cmd.split() else ""
+                if first_tok in DIRECT_READ_CMDS:
+                    for tok in cmd.split()[1:]:
+                        if tok.startswith("-"):
+                            continue
+                        norm = normalize_repo_path(tok)
+                        if "/" in norm and norm.count("/") >= 2:
+                            bname = posixpath.basename(norm)
+                            dname = posixpath.dirname(norm)
+                            if bname not in seen_corpus and dname not in seen_corpus:
+                                return False, f"ungrounded_jump:{norm}"
+        elif role == "tool" and msg.get("name") == "terminal":
+            out = str(msg.get("content") or "")
+            if out.startswith("ERROR:"):
+                return False, "rejected_or_failed_tool_call"
+            seen_corpus += "\n" + out
+
+    for sub in submitted_files:
+        if normalize_repo_path(sub) not in inspected:
+            return False, f"uninspected_submission:{sub}"
+
+    return True, "ok"
+
+
+def synthesize_teacher_trajectory(
+    task: dict[str, Any],
+    manifest_by_id: dict[str, dict[str, str]],
+    zips_dir: Path,
+    *,
+    api_base: str,
+    model: str,
+    api_key: str,
+    max_attempts: int = 3,
+    max_chars: int = 1200,
+    max_total_tokens: int = 12288,
+    seed: int = 100,
+) -> dict[str, Any] | None:
+    mrow = manifest_by_id.get(task["alpha_id"], {})
+    sys_prompt = build_privileged_teacher_system_prompt(mrow, task["phase"])
+    zip_path = zips_dir / task["zip_relpath"]
+    custom_prompt = task.get("custom_user_prompt")
+
+    for attempt in range(max_attempts):
+        client = OpenAIVLLMClient(
+            api_base,
+            model,
+            api_key=api_key,
+            temperature=0.4 + 0.15 * attempt,
+            max_tokens=4096,
+            frequency_penalty=0.2,
+            seed=seed + attempt,
+        )
+        ep = run_episode(
+            client,
+            zip_path,
+            task["cwe_descriptions"],
+            system_prompt=sys_prompt,
+            custom_user_prompt=custom_prompt,
+            max_turns=18,
+            max_terminal_calls=12,
+            max_chars=max_chars,
+            permissive=True,
+        )
+        if ep["api_error"] or ep["n_rejected_calls"] > 0 or ep["n_terminal_calls"] > 12:
+            continue
+        grade = grade_rollout(task, ep)
+        if not grade["solved"]:
+            continue
+        causal_ok, _ = verify_causal_discovery_order(ep["trace"], ep["submitted_files"])
+        if not causal_ok:
+            continue
+        total_toks = ep["max_prompt_tokens"] + ep["total_completion_tokens"]
+        if total_toks > max_total_tokens:
+            continue
+        return {
+            "task_id": task["task_id"],
+            "alpha_id": task["alpha_id"],
+            "ecosystem": task["ecosystem"],
+            "phase": task["phase"],
+            "source": f"privileged_teacher:{model}",
+            "reward": grade["reward"],
+            "n_terminal_calls": ep["n_terminal_calls"],
+            "total_tokens": total_toks,
+            "messages": strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt),
+        }
+    return None
+
+
+def export_human_audit_sample(
+    sft_rows: list[dict[str, Any]],
+    output_path: Path,
+    *,
+    n_sample: int = 100,
+    seed: int = 42,
+) -> None:
+    rng = random.Random(seed)
+    sample = rng.sample(sft_rows, min(n_sample, len(sft_rows)))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as fh:
+        for idx, row in enumerate(sample):
+            fh.write(json.dumps({"audit_index": idx, **row}) + "\n")
+
+
+def main() -> None:
+    load_dotenv_file()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--hard-tasks-jsonl", type=Path, default=None)
+    parser.add_argument("--onpolicy-sft-jsonl", type=Path, default=None)
+    parser.add_argument("--general-replay-jsonl", type=Path, default=None)
+    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--zips-dir", type=Path, default=None)
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument(
+        "--teacher-api-base",
+        type=str,
+        default=os.environ.get("NEBIUS_API_BASE", "https://api.tokenfactory.nebius.com/v1"),
+    )
+    parser.add_argument("--teacher-model", type=str, default="zai-org/GLM-5.4")
+    parser.add_argument("--max-chars", type=int, default=1200)
+    parser.add_argument("--max-total-tokens", type=int, default=12288)
+    parser.add_argument("--replay-ratio", type=float, default=0.15)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    scratch = default_scratch_dir()
+    manifest_path = args.manifest or (scratch / "phase2_train" / "manifest.csv")
+    zips_dir = args.zips_dir or (scratch / "phase2_train" / "zips")
+    hard_path = args.hard_tasks_jsonl or (scratch / "phase2_screen" / "hard_0_of_8_tasks.jsonl")
+    onpolicy_path = args.onpolicy_sft_jsonl or (scratch / "phase2_screen" / "onpolicy_sft_trajectories.jsonl")
+    out_dir = args.output_dir or (scratch / "trajectories")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with open(manifest_path, encoding="utf-8") as fh:
+        manifest_by_id = {r["alpha_id"]: r for r in csv.DictReader(fh)}
+
+    teacher_rows: list[dict[str, Any]] = []
+    if hard_path.is_file():
+        api_key = (os.environ.get("NEBIUS_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+        if not api_key:
+            raise RuntimeError("NEBIUS_API_KEY required for teacher synthesis")
+        hard_tasks = [json.loads(ln) for ln in hard_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        teacher_cache = out_dir / "teacher_sft_trajectories.jsonl"
+        done_ids: set[str] = set()
+        if teacher_cache.is_file():
+            for ln in teacher_cache.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    obj = json.loads(ln)
+                    teacher_rows.append(obj)
+                    done_ids.add(obj["task_id"])
+
+        todo = [t for t in hard_tasks if t["task_id"] not in done_ids]
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futs = {
+                pool.submit(
+                    synthesize_teacher_trajectory,
+                    t,
+                    manifest_by_id,
+                    zips_dir,
+                    api_base=args.teacher_api_base,
+                    model=args.teacher_model,
+                    api_key=api_key,
+                    max_chars=args.max_chars,
+                    max_total_tokens=args.max_total_tokens,
+                    seed=args.seed,
+                ): t["task_id"]
+                for t in todo
+            }
+            with open(teacher_cache, "a", encoding="utf-8") as fh:
+                for fut in tqdm(as_completed(futs), total=len(futs), desc="Privileged-Hint Teacher SFT"):
+                    res = fut.result()
+                    if res is not None:
+                        teacher_rows.append(res)
+                        fh.write(json.dumps(res) + "\n")
+                        fh.flush()
+
+    security_sft: list[dict[str, Any]] = list(teacher_rows)
+    if onpolicy_path.is_file():
+        for ln in onpolicy_path.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                security_sft.append(json.loads(ln))
+
+    replay_rows: list[dict[str, Any]] = []
+    if args.general_replay_jsonl and args.general_replay_jsonl.is_file():
+        raw_replay = [
+            json.loads(ln) for ln in args.general_replay_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()
+        ]
+        target_replay = int(round((len(security_sft) * args.replay_ratio) / max(1e-6, 1.0 - args.replay_ratio)))
+        rng = random.Random(args.seed)
+        rng.shuffle(raw_replay)
+        replay_rows = raw_replay[:target_replay]
+
+    combined = security_sft + replay_rows
+    random.Random(args.seed).shuffle(combined)
+
+    final_sft_path = out_dir / "stage1_sft_corpus.jsonl"
+    with open(final_sft_path, "w", encoding="utf-8") as fh:
+        for row in combined:
+            fh.write(json.dumps(row) + "\n")
+
+    audit_path = out_dir / "sft_human_audit_100.jsonl"
+    export_human_audit_sample(security_sft, audit_path, n_sample=100, seed=args.seed)
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "security_sft_count": len(security_sft),
+                "teacher_sft_count": len(teacher_rows),
+                "general_replay_count": len(replay_rows),
+                "total_stage1_sft": len(combined),
+                "stage1_sft_path": str(final_sft_path),
+                "human_audit_100_path": str(audit_path),
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+if __name__ == "__main__":
+    main()
