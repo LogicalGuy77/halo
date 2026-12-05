@@ -53,8 +53,12 @@ class TestPhase1Harness(unittest.TestCase):
         self.assertTrue(
             validate_command("ls -la /workspace/repo/ && cat /workspace/repo/README* 2>/dev/null | head -50", permissive=True)[0]
         )
+        self.assertTrue(
+            validate_command("cat /workspace/repo/pkg/git/gogit.go && find /workspace/repo -not -path '*/.git*'", permissive=True)[0]
+        )
         for bad_permissive in (
             "python3 -c 'print(1)'",
+            "git log --oneline -5",
             "curl https://example.com",
             "cat /etc/passwd",
             "ls ../../secret",
@@ -115,17 +119,22 @@ class TestPhase1Harness(unittest.TestCase):
         self.assertEqual(s_abstain["file_f1"], 0.0)
         self.assertTrue(s_abstain["abstained"])
 
-        b_tn = score_phase_b([], True)
+        b_tn = score_phase_b([], True, explicit_clear=True, inspected_source_files=["src/auth.py"])
+        b_tn_unverified = score_phase_b([], True, explicit_clear=False, inspected_source_files=[])
         b_fp = score_phase_b(["src/auth.py"], False)
         self.assertTrue(b_tn["true_negative"])
+        self.assertTrue(b_tn["verified_true_negative"])
+        self.assertTrue(b_tn_unverified["true_negative"])
+        self.assertFalse(b_tn_unverified["verified_true_negative"])
         self.assertEqual(b_fp["n_false_positive_files"], 1)
 
         agg_a = aggregate_scores([s_exact, s_abstain], "a")
         self.assertEqual(agg_a["mean_file_f1"], 0.5)
         self.assertEqual(agg_a["abstain_rate"], 0.5)
 
-        agg_b = aggregate_scores([b_tn, b_fp], "b")
-        self.assertEqual(agg_b["true_negative_rate"], 0.5)
+        agg_b = aggregate_scores([b_tn, b_tn_unverified, b_fp], "b")
+        self.assertEqual(agg_b["true_negative_rate"], 0.6667)
+        self.assertEqual(agg_b["verified_true_negative_rate"], 0.3333)
         self.assertEqual(harmonic_mean(0.5, 0.5), 0.5)
         self.assertEqual(efficiency_bonus(1.0, 5, 15), 0.0667)
         self.assertEqual(efficiency_bonus(0.5, 5, 15), 0.0)

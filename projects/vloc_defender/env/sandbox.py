@@ -117,8 +117,37 @@ DENIED_PATTERNS = (
     r"\bfind\b[^\n|]*-(?:exec|execdir|delete|ok|fprint)",
 )
 
+PERMISSIVE_DENIED_CMDS = frozenset(
+    {
+        "python",
+        "python3",
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "node",
+        "perl",
+        "ruby",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "ssh",
+        "scp",
+        "git",
+        "rm",
+        "mv",
+        "cp",
+        "chmod",
+        "chown",
+        "touch",
+        "mkdir",
+        "tee",
+        "dd",
+    }
+)
+
 PERMISSIVE_DENIED_PATTERNS = (
-    r"\b(?:python|python3|bash|sh|zsh|dash|node|perl|ruby|curl|wget|nc|ncat|ssh|scp|git|rm|mv|cp|chmod|chown|touch|mkdir|tee|dd)\b",
     r"\$\(",
     r"`",
     r"\bsed\b[^\n|;&]*\s-i",
@@ -172,6 +201,10 @@ def validate_command(cmd: str, *, permissive: bool = False) -> tuple[bool, str]:
         for segment in (part.strip() for part in re.split(r"\|\||&&|[|;]", stripped)):
             if not segment:
                 continue
+            parts = segment.split()
+            cmd_name = os.path.basename(parts[0])
+            if cmd_name in PERMISSIVE_DENIED_CMDS:
+                return False, f"command not allowed: {cmd_name}"
             path_err = _has_disallowed_path(segment, allow_dev_null=True)
             if path_err:
                 return False, path_err

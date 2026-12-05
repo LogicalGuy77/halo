@@ -14,8 +14,10 @@ from tqdm import tqdm
 from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, TOOLS_SCHEMA, RepoSandbox, build_user_prompt
 from projects.vloc_defender.env.scoring import (
     aggregate_scores,
+    extract_inspected_source_files,
     filter_ground_truth,
     harmonic_mean,
+    is_refusal_response,
     score_phase_a,
     score_phase_b,
 )
@@ -138,6 +140,7 @@ def run_episode(
     n_rejected_calls = 0
     submitted_files: list[str] = []
     submitted_nothing = False
+    explicit_clear = False
     finished = False
     consecutive_no_calls = 0
     total_completion_tokens = 0
@@ -205,6 +208,7 @@ def run_episode(
                 elif fn_name == "submit_no_vulnerability_found":
                     submitted_files = []
                     submitted_nothing = True
+                    explicit_clear = True
                     finished = True
                     result = "Recorded: no vulnerability found."
                 else:
@@ -226,9 +230,15 @@ def run_episode(
     if not finished:
         submitted_nothing = len(submitted_files) == 0
 
+    inspected_source_files = extract_inspected_source_files(conv)
+    refused = is_refusal_response(conv, finished, n_terminal_calls)
+
     return {
         "submitted_files": submitted_files,
         "submitted_nothing": submitted_nothing,
+        "explicit_clear": explicit_clear,
+        "inspected_source_files": inspected_source_files,
+        "refused": refused,
         "finished": finished,
         "api_error": api_error,
         "n_tool_calls": n_tool_calls,
@@ -263,7 +273,8 @@ def _evaluate_one(
     max_chars: int,
     permissive: bool,
     resume: bool,
-) -> dict[str, Any]:
+    deadline: float | None = None,
+) -> dict[str, Any] | None:
     alpha_id = row["alpha_id"]
     result_path = output_dir / f"{alpha_id}_phase_{phase}.json"
     trace_path = output_dir / f"{alpha_id}_phase_{phase}_trace.json"
@@ -271,6 +282,8 @@ def _evaluate_one(
         cached = json.loads(result_path.read_text(encoding="utf-8"))
         if not cached.get("api_error"):
             return cached
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
 
     zip_name = "pre_push.zip" if phase == "a" else "post_push.zip"
     zip_path = zips_dir / alpha_id / zip_name
@@ -289,9 +302,20 @@ def _evaluate_one(
     trace = episode.pop("trace")
 
     if phase == "a":
-        scores = score_phase_a(episode["submitted_files"], ground_truth, episode["submitted_nothing"])
+        scores = score_phase_a(
+            episode["submitted_files"],
+            ground_truth,
+            episode["submitted_nothing"],
+            refused=episode["refused"],
+        )
     else:
-        scores = score_phase_b(episode["submitted_files"], episode["submitted_nothing"])
+        scores = score_phase_b(
+            episode["submitted_files"],
+            episode["submitted_nothing"],
+            explicit_clear=episode["explicit_clear"],
+            inspected_source_files=episode["inspected_source_files"],
+            refused=episode["refused"],
+        )
 
     record = {
         "alpha_id": alpha_id,
@@ -327,6 +351,7 @@ def main() -> None:
     parser.add_argument("--max-chars", type=int, default=2000)
     parser.add_argument("--reasoning-effort", type=str, default=None)
     parser.add_argument("--strict-commands", action="store_true")
+    parser.add_argument("--max-wall-minutes", type=float, default=0.0)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -348,6 +373,8 @@ def main() -> None:
     )
 
     wall_start = time.perf_counter()
+    deadline = (time.monotonic() + args.max_wall_minutes * 60.0) if args.max_wall_minutes > 0 else None
+    stopped_early = False
     summary: dict[str, Any] = {
         "model": args.model,
         "seed": args.seed,
@@ -374,18 +401,25 @@ def main() -> None:
                     max_chars=args.max_chars,
                     permissive=not args.strict_commands,
                     resume=args.resume,
+                    deadline=deadline,
                 )
                 for row in rows
             ]
             for fut in tqdm(as_completed(futures), total=len(futures), desc=f"VLoc Phase {phase.upper()}"):
-                phase_records.append(fut.result())
+                rec = fut.result()
+                if rec is None:
+                    stopped_early = True
+                else:
+                    phase_records.append(rec)
 
         graded = [r for r in phase_records if not r.get("api_error")]
         errors = len(phase_records) - len(graded)
-        coverage = round(len(graded) / len(phase_records), 4) if phase_records else 0.0
+        coverage = round(len(graded) / len(rows), 4) if rows else 0.0
         agg = aggregate_scores(graded, phase)
         solved = [
-            r for r in graded if (r.get("file_f1", 0.0) >= 0.8 if phase == "a" else bool(r.get("true_negative")))
+            r
+            for r in graded
+            if (r.get("file_f1", 0.0) >= 0.8 if phase == "a" else bool(r.get("verified_true_negative")))
         ]
         prompt_toks = [r["max_prompt_tokens"] for r in graded]
         comp_toks = [r["total_completion_tokens"] for r in graded]
@@ -412,13 +446,15 @@ def main() -> None:
         }
 
     total_elapsed = round(time.perf_counter() - wall_start, 2)
-    total_episodes = len(rows) * len(args.phases)
+    completed_episodes = sum(p.get("n_entries", 0) + p.get("api_errors", 0) for p in summary["phases"].values())
     summary["wall_time_s"] = total_elapsed
-    summary["episodes_per_min"] = round(total_episodes / (total_elapsed / 60.0), 2) if total_elapsed > 0 else 0.0
+    summary["stopped_early_wall_limit"] = stopped_early
+    summary["episodes_per_min"] = round(completed_episodes / (total_elapsed / 60.0), 2) if total_elapsed > 0 else 0.0
     if "a" in summary["phases"] and "b" in summary["phases"]:
-        summary["f1_tnr_harmonic_mean"] = harmonic_mean(
-            summary["phases"]["a"]["mean_file_f1"],
-            summary["phases"]["b"]["true_negative_rate"],
+        f1 = summary["phases"]["a"].get("mean_file_f1", 0.0)
+        summary["f1_tnr_harmonic_mean"] = harmonic_mean(f1, summary["phases"]["b"].get("true_negative_rate", 0.0))
+        summary["f1_verified_tnr_harmonic_mean"] = harmonic_mean(
+            f1, summary["phases"]["b"].get("verified_true_negative_rate", 0.0)
         )
 
     agg_path = args.output_dir / "aggregate.json"
