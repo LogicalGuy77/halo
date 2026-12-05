@@ -265,6 +265,7 @@ def main() -> None:
     parser.add_argument("--max-zip-kb", type=int, default=None)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--allow-partial", action="store_true")
     args = parser.parse_args()
 
     out_dir: Path = args.output_dir
@@ -296,6 +297,11 @@ def main() -> None:
             else:
                 failures.append((aid, detail))
 
+    if failures and args.allow_partial:
+        failed_ids = {aid for aid, _ in failures}
+        kept = [row for row in selected if row["alpha_id"] not in failed_ids]
+        write_manifest(kept, subset_manifest)
+
     summary = {
         "n_requested": len(selected),
         "verified_ok": ok,
@@ -306,7 +312,7 @@ def main() -> None:
         "zips_dir": str(zips_dir),
     }
     sys.stdout.write(str(json.dumps(summary, indent=2)) + "\n")
-    if failures:
+    if failures and not args.allow_partial:
         raise SystemExit(1)
 
 

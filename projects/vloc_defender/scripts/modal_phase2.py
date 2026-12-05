@@ -184,7 +184,7 @@ def run_track2_baselines(
     base_out.mkdir(parents=True, exist_ok=True)
     vloc_dir = Path("/mnt/halo/vloc_500")
 
-    if run_vloc_500 and (not (vloc_dir / "manifest.csv").is_file() or len(list((vloc_dir / "zips").glob("*"))) < 500):
+    if run_vloc_500 and (not (vloc_dir / "manifest.csv").is_file() or len(list((vloc_dir / "zips").glob("*"))) < 495):
         subprocess.run(
             [
                 sys.executable,
@@ -198,6 +198,7 @@ def run_track2_baselines(
                 str(seed),
                 "--workers",
                 "16",
+                "--allow-partial",
             ],
             check=True,
         )
