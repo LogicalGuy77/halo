@@ -293,7 +293,7 @@ def run_track2_baselines(
             volume.commit()
 
         if run_general:
-            gen_out = base_out / "general_eval.json"
+            gen_dir = base_out / "general_eval"
             subprocess.run(
                 [
                     sys.executable,
@@ -303,20 +303,20 @@ def run_track2_baselines(
                     "http://127.0.0.1:8000/v1",
                     "--model",
                     model_path,
-                    "--cache-dir",
-                    "/mnt/halo/general_eval_cache",
-                    "--n-per-task",
+                    "--slice-jsonl",
+                    "/mnt/halo/general_eval_cache/step4_general_200.jsonl",
+                    "--n-per-suite",
                     "50",
                     "--workers",
-                    "8",
+                    "16",
                     "--seed",
                     str(seed),
-                    "--output-json",
-                    str(gen_out),
+                    "--output-dir",
+                    str(gen_dir),
                 ],
                 check=True,
             )
-            summaries["general_eval"] = json.loads(gen_out.read_text(encoding="utf-8"))
+            summaries["general_eval"] = json.loads((gen_dir / "general_summary.json").read_text(encoding="utf-8"))
             volume.commit()
 
         if run_offense:
