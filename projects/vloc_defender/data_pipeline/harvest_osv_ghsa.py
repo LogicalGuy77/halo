@@ -339,15 +339,24 @@ def select_stratified_candidates(
     target_total: int,
     *,
     max_per_repo: int = 3,
+    ecosystems: set[str] | None = None,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
     rng = random.Random(seed)
     by_eco: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in candidates:
+        if ecosystems and item["ecosystem"] not in ecosystems:
+            continue
         by_eco[item["ecosystem"]].append(item)
 
+    raw_shares = {
+        eco: share for eco, share in TARGET_ECOSYSTEM_SHARES.items() if not ecosystems or eco in ecosystems
+    }
+    share_sum = sum(raw_shares.values()) or 1.0
+    shares = {eco: share / share_sum for eco, share in raw_shares.items()}
+
     selected: list[dict[str, Any]] = []
-    for eco, share in TARGET_ECOSYSTEM_SHARES.items():
+    for eco, share in shares.items():
         pool = by_eco.get(eco, [])
         rng.shuffle(pool)
         pool.sort(
@@ -544,10 +553,16 @@ def verify_single_candidate_github(
 
 def main() -> None:
     load_dotenv_file()
+    default_scratch = Path(os.environ.get("VLOC_SCRATCH_DIR") or (Path.home() / ".cache" / "vloc_defender"))
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scratch-dir", type=Path, default=Path.home() / "post-training" / "scratch")
+    parser.add_argument("--scratch-dir", type=Path, default=default_scratch)
     parser.add_argument("--target-candidates", type=int, default=2000)
     parser.add_argument("--max-per-repo", type=int, default=3)
+    parser.add_argument("--min-repo-kb", type=int, default=50)
+    parser.add_argument("--max-repo-kb", type=int, default=100_000)
+    parser.add_argument("--ecosystems", type=str, default=None)
+    parser.add_argument("--min-year", type=str, default=None)
+    parser.add_argument("--exclude-manifests", type=str, default=None)
     parser.add_argument("--resolve-github", action="store_true")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
@@ -561,10 +576,25 @@ def main() -> None:
 
     firewall = VLocFirewall(vloc_rows)
     all_candidates = scan_offline_candidates(db_dir, firewall, cwe_catalog)
+    excluded_ghsas: set[str] = set()
+    if args.exclude_manifests:
+        for raw_mp in args.exclude_manifests.split(","):
+            mp = Path(raw_mp.strip())
+            if mp.is_file():
+                for erow in load_or_fetch_manifest(mp):
+                    gid = str(erow.get("ghsa_id") or "").strip().upper()
+                    if gid:
+                        excluded_ghsas.add(gid)
+    if excluded_ghsas:
+        all_candidates = [c for c in all_candidates if c["ghsa_id"].strip().upper() not in excluded_ghsas]
+    if args.min_year:
+        all_candidates = [c for c in all_candidates if str(c.get("year") or "") >= args.min_year]
+    eco_filter = {e.strip().lower() for e in args.ecosystems.split(",") if e.strip()} if args.ecosystems else None
     selected = select_stratified_candidates(
         all_candidates,
         args.target_candidates,
         max_per_repo=args.max_per_repo,
+        ecosystems=eco_filter,
         seed=args.seed,
     )
 
@@ -606,7 +636,17 @@ def main() -> None:
         newly_verified: list[dict[str, Any]] = []
 
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futs = {pool.submit(verify_single_candidate_github, c, gh_client, firewall): c["ghsa_id"] for c in todo}
+            futs = {
+                pool.submit(
+                    verify_single_candidate_github,
+                    c,
+                    gh_client,
+                    firewall,
+                    min_repo_kb=args.min_repo_kb,
+                    max_repo_kb=args.max_repo_kb,
+                ): c["ghsa_id"]
+                for c in todo
+            }
             with open(verified_path, "a", encoding="utf-8") as out_fh:
                 for fut in tqdm(as_completed(futs), total=len(futs), desc="GitHub Gate-2 Verify"):
                     status, rec = fut.result()

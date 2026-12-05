@@ -6,9 +6,6 @@ import tarfile
 from pathlib import Path
 
 import modal
-from huggingface_hub import hf_hub_download
-
-from projects.vloc_defender.scripts.modal_probe import _start_vllm, _wait_for_vllm
 
 _PARENTS = Path(__file__).resolve().parents
 VLOC_PKG = _PARENTS[1] if len(_PARENTS) > 1 and (_PARENTS[1] / "env").is_dir() else Path("/app/projects/vloc_defender")
@@ -43,6 +40,8 @@ vllm_image = (
 
 
 def _ensure_phase2_dataset(dataset_repo: str = DATASET_REPO) -> Path:
+    from huggingface_hub import hf_hub_download
+
     for sub in ("hf", "cache/flashinfer", "cache/triton", "cache/vllm", "tmp"):
         (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
 
@@ -92,6 +91,8 @@ def run_goldilocks_screen(
     shard_tag = f"off{task_offset}_n{n_tasks}"
     out_dir = Path(f"/mnt/halo/phase2_screen_{shard_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    from projects.vloc_defender.scripts.modal_probe import _start_vllm, _wait_for_vllm
 
     proc = _start_vllm(model_path, use_dspark=True, log_path="/tmp/vllm_screen.log")
     try:
@@ -151,21 +152,26 @@ def run_goldilocks_screen(
 
 @app.local_entrypoint()
 def main(
+    model_path: str = BASE_MODEL,
+    dataset_repo: str = DATASET_REPO,
     task_offset: int = 0,
     n_tasks: int = 400,
     n_tries: int = 8,
     workers: int = 16,
     seed: int = 42,
-    local_out_dir: str = "/mnt/e/halo-vloc-scratch/phase2_screen",
+    local_out_dir: str = "",
 ) -> None:
     res = run_goldilocks_screen.remote(
+        model_path=model_path,
+        dataset_repo=dataset_repo,
         task_offset=task_offset,
         n_tasks=n_tasks,
         n_tries=n_tries,
         workers=workers,
         seed=seed,
     )
-    out = Path(local_out_dir)
+    default_base = Path(os.environ.get("VLOC_SCRATCH_DIR") or (Path.home() / ".cache" / "vloc_defender"))
+    out = Path(local_out_dir) if local_out_dir else (default_base / "phase2_screen")
     out.mkdir(parents=True, exist_ok=True)
     counts = {}
     for fname, content in res["files"].items():

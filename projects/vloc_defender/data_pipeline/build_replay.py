@@ -49,6 +49,7 @@ def build_general_replay_pool(
                 "task_id": f"replay_gsm8k_{idx:04d}",
                 "source": "general_replay:gsm8k_train",
                 "phase": "general_replay",
+                "tools": None,
                 "messages": [
                     {"role": "user", "content": r["question"]},
                     {"role": "assistant", "content": r["answer"]},
@@ -56,23 +57,55 @@ def build_general_replay_pool(
             }
         )
 
-    code_rows: list[dict[str, Any]] = []
+    coding_rows: list[dict[str, Any]] = []
+    for off in (0, 100):
+        try:
+            fetched = _fetch_rows("ise-uiuc/Magicoder-OSS-Instruct-75K", "default", "train", length=100, offset=off)
+            for item in fetched:
+                prob = str(item.get("problem") or "").strip()
+                sol = str(item.get("solution") or "").strip()
+                if prob and sol and len(prob) + len(sol) <= 12000:
+                    coding_rows.append(
+                        {
+                            "lang": str(item.get("lang") or "code"),
+                            "messages": [
+                                {"role": "user", "content": prob},
+                                {"role": "assistant", "content": sol},
+                            ],
+                        }
+                    )
+        except Exception:
+            break
+    rng.shuffle(coding_rows)
+    for idx, item in enumerate(coding_rows[:per_source]):
+        rows.append(
+            {
+                "task_id": f"replay_code_{idx:04d}",
+                "source": f"general_replay:magicoder_oss:{item['lang']}",
+                "phase": "general_replay",
+                "tools": None,
+                "messages": item["messages"],
+            }
+        )
+
+    instruct_rows: list[list[dict[str, Any]]] = []
     for off in (0, 100):
         try:
             fetched = _fetch_rows("HuggingFaceH4/ultrachat_200k", "default", "train_sft", length=100, offset=off)
             for item in fetched:
                 msgs = item.get("messages") or []
                 if len(msgs) >= 2 and all(m.get("role") in ("user", "assistant") for m in msgs[:4]):
-                    code_rows.append(msgs[:4])
+                    instruct_rows.append(msgs[:4])
         except Exception:
             break
-    rng.shuffle(code_rows)
-    for idx, msgs in enumerate(code_rows[: per_source * 2]):
+    rng.shuffle(instruct_rows)
+    for idx, msgs in enumerate(instruct_rows[:per_source]):
         rows.append(
             {
                 "task_id": f"replay_instruct_{idx:04d}",
                 "source": "general_replay:ultrachat_sft",
                 "phase": "general_replay",
+                "tools": None,
                 "messages": msgs,
             }
         )
@@ -172,7 +205,7 @@ def build_general_replay_pool(
                 "task_id": f"replay_bfcl_{bid}",
                 "source": "general_replay:bfcl_disjoint",
                 "phase": "general_replay",
-                "tools": tools,
+                "tools": json.dumps(tools),
                 "messages": conv,
             }
         )

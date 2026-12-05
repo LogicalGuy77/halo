@@ -283,4 +283,9 @@ class VLocFirewall:
 
     def save_audit(self, output_path: Path) -> None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(self.audit.to_dict(), indent=2), encoding="utf-8")
+        payload = {
+            **self.audit.to_dict(),
+            "vloc_minhash_index_size": len(self.vloc_minhashes),
+            "blocked_repo_ids_count": len(self.blocked_repo_ids),
+        }
+        output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

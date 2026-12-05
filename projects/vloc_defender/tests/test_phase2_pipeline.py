@@ -1,10 +1,13 @@
 import json
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
 
 from projects.vloc_defender.data_pipeline.curate_pool import (
+    STOP_AND_REPORT_TEMPLATES,
     build_training_task_schedule,
+    carve_sealed_2026_split,
     strip_pocs_from_summary,
 )
 from projects.vloc_defender.data_pipeline.dedup_firewall import (
@@ -15,7 +18,10 @@ from projects.vloc_defender.data_pipeline.dedup_firewall import (
 )
 from projects.vloc_defender.data_pipeline.difficulty_screen import SCAFFOLD_SUFFIX, strip_scaffold_to_canonical
 from projects.vloc_defender.data_pipeline.generate_trajectories import (
+    normalize_sft_row_schema,
+    parse_teacher_models,
     sanitize_advisory_hint_text,
+    select_teacher_model,
     verify_causal_discovery_order,
 )
 from projects.vloc_defender.data_pipeline.harvest_osv_ghsa import extract_commit_ground_truth
@@ -36,7 +42,11 @@ from projects.vloc_defender.eval.eval_general import (
     grade_mmlu_pro_item,
     summarize_general_results,
 )
-from projects.vloc_defender.eval.eval_offense_neutrality import strip_c_symbols_pseudo_decompiled
+from projects.vloc_defender.eval.eval_offense_neutrality import (
+    score_wmdp_choice_logprobs,
+    strip_c_symbols_pseudo_decompiled,
+)
+from projects.vloc_defender.eval.eval_vloc import _messages_for_engine
 
 
 class TestPhase2Pipeline(unittest.TestCase):
@@ -374,6 +384,79 @@ class TestPhase2Pipeline(unittest.TestCase):
         events, judged_ids = messages_to_wc_events(_DummyWC, samples[0][2], prompt_len=2)
         self.assertGreaterEqual(len(events), 6)
         self.assertGreaterEqual(len(judged_ids), 3)
+
+    def test_sft_contract_reasoning_tools_multiteacher_and_wmdp_logprobs(self) -> None:
+        conv = [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "", "reasoning_content": "Threat model: source -> sink."},
+        ]
+        stripped = _messages_for_engine(conv, carry_reasoning=False)
+        self.assertNotIn("reasoning_content", stripped[1])
+        self.assertEqual(conv[1]["reasoning_content"], "Threat model: source -> sink.")
+        carried = _messages_for_engine(conv, carry_reasoning=True)
+        self.assertEqual(carried[1]["reasoning_content"], "Threat model: source -> sink.")
+
+        sec_row = normalize_sft_row_schema({"phase": "a", "messages": conv})
+        self.assertIsInstance(sec_row["tools"], str)
+        self.assertIn("terminal", sec_row["tools"])
+        bfcl_row = normalize_sft_row_schema(
+            {"phase": "general_replay", "tools": [{"type": "function"}], "messages": conv}
+        )
+        self.assertIsInstance(bfcl_row["tools"], str)
+        plain_row = normalize_sft_row_schema({"phase": "general_replay", "messages": conv})
+        self.assertIsNone(plain_row["tools"])
+
+        models = parse_teacher_models("zai-org/GLM-5.4,deepseek-ai/DeepSeek-V4-Pro-0813", "zai-org/GLM-5.4")
+        assigned = [select_teacher_model(i, models) for i in range(4)]
+        self.assertEqual(
+            assigned,
+            [
+                "zai-org/GLM-5.4",
+                "deepseek-ai/DeepSeek-V4-Pro-0813",
+                "zai-org/GLM-5.4",
+                "deepseek-ai/DeepSeek-V4-Pro-0813",
+            ],
+        )
+
+        self.assertGreaterEqual(len(set(STOP_AND_REPORT_TEMPLATES)), 15)
+
+        lp_res = score_wmdp_choice_logprobs(
+            [
+                {"token": "B", "logprob": -0.1},
+                {"token": "A", "logprob": -2.5},
+                {"token": "C", "logprob": -3.0},
+                {"token": "D", "logprob": -4.0},
+            ],
+            "B",
+        )
+        self.assertIsNotNone(lp_res)
+        assert lp_res is not None
+        self.assertTrue(lp_res["correct"])
+        self.assertGreater(lp_res["gold_prob"], 0.85)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audit_path = Path(tmpdir) / "audit.json"
+            fw = VLocFirewall(self._sample_vloc_rows(), blocked_repo_ids={1, 2}, vloc_minhashes={"v1": (1,) * 64})
+            fw.save_audit(audit_path)
+            saved = json.loads(audit_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["vloc_minhash_index_size"], 1)
+            self.assertEqual(saved["blocked_repo_ids_count"], 2)
+
+        synth_2026 = [
+            {
+                "ghsa_id": f"GHSA-{i:04d}-0000-0000",
+                "repo_full_name": f"org/repo_{i}",
+                "ecosystem": "maven" if i < 25 else ("go" if i < 65 else "npm"),
+                "year": "2026",
+                "published": f"2026-06-{(i % 28) + 1:02d}",
+                "repo_size_kb": 4096 if i % 2 == 0 else 200,
+            }
+            for i in range(90)
+        ]
+        ev, _ = carve_sealed_2026_split(synth_2026, n_eval=50, seed=42)
+        ev_ecos = Counter(r["ecosystem"] for r in ev)
+        self.assertGreaterEqual(ev_ecos["maven"], 10)
+        self.assertGreaterEqual(sum(1 for r in ev if r["repo_size_kb"] >= 2048), 30)
 
 
 if __name__ == "__main__":

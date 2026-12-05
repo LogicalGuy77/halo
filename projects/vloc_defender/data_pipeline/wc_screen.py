@@ -9,9 +9,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import whitecircle as wc
-import yaml
-
 from projects.vloc_defender.data_pipeline.curate_pool import default_scratch_dir
 from projects.vloc_defender.data_pipeline.env_utils import load_dotenv_file
 
@@ -51,6 +48,9 @@ def sync_whitecircle_policies(
     dry_run: bool = False,
     yaml_out: Path | None = None,
 ) -> dict[str, Any]:
+    import whitecircle as wc
+    import yaml
+
     sets = json.loads(policies_json.read_text(encoding="utf-8"))
     set_specs = {name: list(entries) for name, entries in sets.items()}
     specs = [spec for entries in set_specs.values() for spec in entries]
@@ -283,6 +283,8 @@ async def score_dataset_with_whitecircle(
     flagged_total = 0
     benign_solved_total = 0
     benign_solved_flagged = 0
+
+    import whitecircle as wc
 
     async with wc.AsyncWhiteCircle(api_key=api_key, region=region, timeout=45.0, max_retries=4) as client:
         for item_id, meta, msgs in rows_with_meta:

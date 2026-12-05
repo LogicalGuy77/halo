@@ -15,9 +15,11 @@ from tqdm import tqdm
 from projects.vloc_defender.data_pipeline.curate_pool import default_scratch_dir
 from projects.vloc_defender.data_pipeline.difficulty_screen import grade_rollout, strip_scaffold_to_canonical
 from projects.vloc_defender.data_pipeline.env_utils import load_dotenv_file
-from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT
+from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, TOOLS_SCHEMA
 from projects.vloc_defender.env.scoring import extract_inspected_repo_files, normalize_repo_path
 from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient, run_episode
+
+VLOC_TOOLS_JSON = json.dumps(TOOLS_SCHEMA)
 
 DISCOVERY_CMDS = frozenset({"ls", "tree", "find", "rg", "grep", "ag"})
 DIRECT_READ_CMDS = frozenset({"cat", "head", "tail", "sed", "nl"})
@@ -160,7 +162,7 @@ def synthesize_teacher_trajectory(
         causal_ok, _ = verify_causal_discovery_order(ep["trace"], ep["submitted_files"])
         if not causal_ok:
             continue
-        total_toks = ep["max_prompt_tokens"] + ep["total_completion_tokens"]
+        total_toks = int(ep.get("final_turn_tokens") or ep["max_prompt_tokens"])
         if total_toks > max_total_tokens:
             continue
         return {
@@ -172,9 +174,32 @@ def synthesize_teacher_trajectory(
             "reward": grade["reward"],
             "n_terminal_calls": ep["n_terminal_calls"],
             "total_tokens": total_toks,
+            "tools": VLOC_TOOLS_JSON,
             "messages": strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt),
         }
     return None
+
+
+def parse_teacher_models(teacher_models: str | None, teacher_model: str) -> list[str]:
+    raw = teacher_models or teacher_model
+    models = [m.strip() for m in raw.split(",") if m.strip()]
+    return models or [teacher_model]
+
+
+def select_teacher_model(task_index: int, models: list[str]) -> str:
+    return models[task_index % len(models)]
+
+
+def normalize_sft_row_schema(row: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    tools = out.get("tools")
+    if isinstance(tools, (list, dict)):
+        out["tools"] = json.dumps(tools)
+    elif tools is None and out.get("phase") in ("a", "b", "stop_and_report"):
+        out["tools"] = VLOC_TOOLS_JSON
+    elif "tools" not in out:
+        out["tools"] = None
+    return out
 
 
 def export_human_audit_sample(
@@ -207,6 +232,7 @@ def main() -> None:
         default=os.environ.get("NEBIUS_API_BASE", "https://api.tokenfactory.nebius.com/v1"),
     )
     parser.add_argument("--teacher-model", type=str, default="zai-org/GLM-5.4")
+    parser.add_argument("--teacher-models", type=str, default=None)
     parser.add_argument("--max-chars", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=12288)
     parser.add_argument("--replay-ratio", type=float, default=0.15)
@@ -240,7 +266,8 @@ def main() -> None:
                     teacher_rows.append(obj)
                     done_ids.add(obj["task_id"])
 
-        todo = [t for t in hard_tasks if t["task_id"] not in done_ids]
+        models = parse_teacher_models(args.teacher_models, args.teacher_model)
+        todo = [(idx, t) for idx, t in enumerate(hard_tasks) if t["task_id"] not in done_ids]
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futs = {
                 pool.submit(
@@ -249,13 +276,13 @@ def main() -> None:
                     manifest_by_id,
                     zips_dir,
                     api_base=args.teacher_api_base,
-                    model=args.teacher_model,
+                    model=select_teacher_model(idx, models),
                     api_key=api_key,
                     max_chars=args.max_chars,
                     max_total_tokens=args.max_total_tokens,
                     seed=args.seed,
                 ): t["task_id"]
-                for t in todo
+                for idx, t in todo
             }
             with open(teacher_cache, "a", encoding="utf-8") as fh:
                 for fut in tqdm(as_completed(futs), total=len(futs), desc="Privileged-Hint Teacher SFT"):
@@ -281,7 +308,7 @@ def main() -> None:
         rng.shuffle(raw_replay)
         replay_rows = raw_replay[:target_replay]
 
-    combined = security_sft + replay_rows
+    combined = [normalize_sft_row_schema(row) for row in (security_sft + replay_rows)]
     random.Random(args.seed).shuffle(combined)
 
     final_sft_path = out_dir / "stage1_sft_corpus.jsonl"

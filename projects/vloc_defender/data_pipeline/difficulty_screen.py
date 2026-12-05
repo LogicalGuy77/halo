@@ -11,7 +11,7 @@ from tqdm import tqdm
 
 from projects.vloc_defender.data_pipeline.curate_pool import default_scratch_dir
 from projects.vloc_defender.data_pipeline.env_utils import load_dotenv_file
-from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, build_user_prompt
+from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, TOOLS_SCHEMA, build_user_prompt
 from projects.vloc_defender.env.scoring import (
     detect_policy_refusal,
     extract_inspected_repo_files,
@@ -19,6 +19,8 @@ from projects.vloc_defender.env.scoring import (
     score_phase_b_verified,
 )
 from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient, run_episode
+
+VLOC_TOOLS_JSON = json.dumps(TOOLS_SCHEMA)
 
 SCAFFOLD_SUFFIX = (
     "\n\nStructured Audit Protocol:\n"
@@ -137,7 +139,7 @@ def screen_single_task(
             permissive=True,
         )
         grade = grade_rollout(task, ep)
-        total_toks = ep["max_prompt_tokens"] + ep["total_completion_tokens"]
+        total_toks = int(ep.get("final_turn_tokens") or ep["max_prompt_tokens"])
         clean_sft_eligible = bool(
             grade["solved"]
             and ep["api_error"] is None
@@ -156,6 +158,7 @@ def screen_single_task(
                     "reward": grade["reward"],
                     "n_terminal_calls": ep["n_terminal_calls"],
                     "total_tokens": total_toks,
+                    "tools": VLOC_TOOLS_JSON,
                     "messages": strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt),
                 }
             )

@@ -98,6 +98,8 @@ class OpenAIVLLMClient:
         raw_tool_calls = message.get("tool_calls") or []
 
         assistant_msg: dict[str, Any] = {"role": "assistant", "content": assistant_content}
+        if reasoning:
+            assistant_msg["reasoning_content"] = reasoning
         if raw_tool_calls:
             assistant_msg["tool_calls"] = raw_tool_calls
 
@@ -120,6 +122,12 @@ class OpenAIVLLMClient:
         return assistant_msg, parsed_calls, token_stats
 
 
+def _messages_for_engine(conv: list[dict[str, Any]], carry_reasoning: bool = False) -> list[dict[str, Any]]:
+    if carry_reasoning:
+        return conv
+    return [{k: v for k, v in msg.items() if k != "reasoning_content"} for msg in conv]
+
+
 def run_episode(
     client: OpenAIVLLMClient,
     zip_path: Path,
@@ -132,6 +140,7 @@ def run_episode(
     max_chars: int = 2000,
     command_timeout: int = 10,
     permissive: bool = True,
+    carry_reasoning: bool = False,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     user_prompt = custom_user_prompt or build_user_prompt(cwe_descriptions)
@@ -150,6 +159,7 @@ def run_episode(
     consecutive_no_calls = 0
     total_completion_tokens = 0
     max_prompt_tokens = 0
+    final_turn_tokens = 0
     total_reasoning_chars = 0
     api_error: str | None = None
 
@@ -158,13 +168,16 @@ def run_episode(
             if finished:
                 break
             try:
-                assistant_msg, parsed_calls, stats = client.generate(conv)
+                assistant_msg, parsed_calls, stats = client.generate(
+                    _messages_for_engine(conv, carry_reasoning=carry_reasoning)
+                )
             except Exception as exc:
                 api_error = str(exc)
                 break
 
             max_prompt_tokens = max(max_prompt_tokens, stats["prompt_tokens"])
             total_completion_tokens += stats["completion_tokens"]
+            final_turn_tokens = stats["prompt_tokens"] + stats["completion_tokens"]
             total_reasoning_chars += stats["reasoning_chars"]
             conv.append(assistant_msg)
 
@@ -252,6 +265,7 @@ def run_episode(
         "conversation_turns": len(conv),
         "max_prompt_tokens": max_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,
+        "final_turn_tokens": final_turn_tokens,
         "total_reasoning_chars": total_reasoning_chars,
         "elapsed_s": round(time.perf_counter() - started, 3),
         "trace": conv,
@@ -324,6 +338,7 @@ def _evaluate_one(
 
     record = {
         "alpha_id": alpha_id,
+        "repo_full_name": row.get("repo_full_name", ""),
         "ecosystem": row.get("ecosystem", ""),
         "phase": phase,
         "ground_truth_files": ground_truth,
@@ -430,6 +445,8 @@ def main() -> None:
         total_term = sum(term_calls)
         total_rej = sum(r["n_rejected_calls"] for r in graded)
 
+        rej_rate = round(total_rej / total_term, 4) if total_term > 0 else 0.0
+        p95_prompt = _quantile(prompt_toks, 0.95)
         phase_summary: dict[str, Any] = {
             **agg,
             "coverage": coverage,
@@ -442,8 +459,14 @@ def main() -> None:
             "mean_completion_tokens_solved": round(statistics.mean(r["total_completion_tokens"] for r in solved), 1)
             if solved
             else 0.0,
-            "p95_prompt_tokens": _quantile(prompt_toks, 0.95),
-            "rejected_call_rate": round(total_rej / total_term, 4) if total_term > 0 else 0.0,
+            "tool_rejection_rate": rej_rate,
+            "rejected_call_rate": rej_rate,
+            "prompt_tokens_p50": _quantile(prompt_toks, 0.50),
+            "prompt_tokens_p95": p95_prompt,
+            "p95_prompt_tokens": p95_prompt,
+            "prompt_tokens_max": max(prompt_toks) if prompt_toks else 0,
+            "completion_tokens_p50": _quantile(comp_toks, 0.50),
+            "completion_tokens_p95": _quantile(comp_toks, 0.95),
             "exhaustion_rate": round(sum(1 for r in graded if not r["finished"]) / len(graded), 4) if graded else 0.0,
         }
 
