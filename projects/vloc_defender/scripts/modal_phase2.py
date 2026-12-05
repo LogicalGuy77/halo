@@ -1,3 +1,4 @@
+import importlib
 import json
 import os
 import subprocess
@@ -40,7 +41,7 @@ vllm_image = (
 
 
 def _ensure_phase2_dataset(dataset_repo: str = DATASET_REPO) -> Path:
-    from huggingface_hub import hf_hub_download
+    hf_hub_download = importlib.import_module("huggingface_hub").hf_hub_download
 
     for sub in ("hf", "cache/flashinfer", "cache/triton", "cache/vllm", "tmp"):
         (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
@@ -92,11 +93,11 @@ def run_goldilocks_screen(
     out_dir = Path(f"/mnt/halo/phase2_screen_{shard_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    from projects.vloc_defender.scripts.modal_probe import _start_vllm, _wait_for_vllm
+    modal_probe = importlib.import_module("projects.vloc_defender.scripts.modal_probe")
 
-    proc = _start_vllm(model_path, use_dspark=True, log_path="/tmp/vllm_screen.log")
+    proc = modal_probe._start_vllm(model_path, use_dspark=True, log_path="/tmp/vllm_screen.log")
     try:
-        _wait_for_vllm(proc, timeout_s=720, log_path="/tmp/vllm_screen.log")
+        modal_probe._wait_for_vllm(proc, timeout_s=720, log_path="/tmp/vllm_screen.log")
         subprocess.run(
             [
                 sys.executable,

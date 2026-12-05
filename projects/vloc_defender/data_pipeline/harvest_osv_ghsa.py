@@ -349,9 +349,7 @@ def select_stratified_candidates(
             continue
         by_eco[item["ecosystem"]].append(item)
 
-    raw_shares = {
-        eco: share for eco, share in TARGET_ECOSYSTEM_SHARES.items() if not ecosystems or eco in ecosystems
-    }
+    raw_shares = {eco: share for eco, share in TARGET_ECOSYSTEM_SHARES.items() if not ecosystems or eco in ecosystems}
     share_sum = sum(raw_shares.values()) or 1.0
     shares = {eco: share / share_sum for eco, share in raw_shares.items()}
 

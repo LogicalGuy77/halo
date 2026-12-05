@@ -1,3 +1,4 @@
+import importlib
 import json
 import subprocess
 import sys
@@ -106,7 +107,7 @@ def _start_vllm(
 def _wait_for_vllm(
     proc: subprocess.Popen, port: int = 8000, timeout_s: int = 720, log_path: str = "/tmp/vllm.log"
 ) -> None:
-    import requests
+    requests = importlib.import_module("requests")
 
     deadline = time.time() + timeout_s
     health_url = f"http://127.0.0.1:{port}/health"
@@ -129,17 +130,21 @@ def _wait_for_vllm(
 
 
 def _send_tool_probe(model_name: str, port: int = 8000) -> dict:
-    from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, build_user_prompt
-    from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient
+    sandbox = importlib.import_module("projects.vloc_defender.env.sandbox")
+    eval_vloc = importlib.import_module("projects.vloc_defender.eval.eval_vloc")
 
-    client = OpenAIVLLMClient(f"http://127.0.0.1:{port}/v1", model_name, temperature=0.3, max_tokens=1024, seed=42)
+    client = eval_vloc.OpenAIVLLMClient(
+        f"http://127.0.0.1:{port}/v1", model_name, temperature=0.3, max_tokens=1024, seed=42
+    )
     t0 = time.perf_counter()
     msg, calls, stats = client.generate(
         [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": sandbox.SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": build_user_prompt(["CWE-22: Improper Limitation of a Pathname to a Restricted Directory"]),
+                "content": sandbox.build_user_prompt(
+                    ["CWE-22: Improper Limitation of a Pathname to a Restricted Directory"]
+                ),
             },
         ]
     )
@@ -171,9 +176,9 @@ def probe_vllm_model(model_path: str = BASE_MODEL, use_dspark: bool = True) -> d
 
 @app.function(image=halo_image, volumes={"/mnt/halo": volume}, secrets=[hf_secret], timeout=15 * 60)
 def export_adapter(adapter_dir: str, output_dir: str, base_model: str = BASE_MODEL) -> dict:
-    from projects.vloc_defender.scripts.export_merged import export_streaming_merged
+    export_merged = importlib.import_module("projects.vloc_defender.scripts.export_merged")
 
-    result = export_streaming_merged(Path(adapter_dir), Path(output_dir), base_model=base_model)
+    result = export_merged.export_streaming_merged(Path(adapter_dir), Path(output_dir), base_model=base_model)
     volume.commit()
     return result
 

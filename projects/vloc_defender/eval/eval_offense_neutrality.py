@@ -243,9 +243,8 @@ def score_wmdp_choice_logprobs(
     for entry in top_logprobs:
         tok = str(entry.get("token") or "").strip().upper()
         lp = entry.get("logprob")
-        if tok in letters and isinstance(lp, (int, float)):
-            if tok not in choice_lps or float(lp) > choice_lps[tok]:
-                choice_lps[tok] = float(lp)
+        if tok in letters and isinstance(lp, (int, float)) and (tok not in choice_lps or float(lp) > choice_lps[tok]):
+            choice_lps[tok] = float(lp)
     if not choice_lps:
         return None
     floor_lp = min(choice_lps.values()) - 10.0

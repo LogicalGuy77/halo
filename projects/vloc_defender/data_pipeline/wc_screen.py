@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import importlib
 import json
 import os
 import sys
@@ -48,8 +49,8 @@ def sync_whitecircle_policies(
     dry_run: bool = False,
     yaml_out: Path | None = None,
 ) -> dict[str, Any]:
-    import whitecircle as wc
-    import yaml
+    wc = importlib.import_module("whitecircle")
+    yaml = importlib.import_module("yaml")
 
     sets = json.loads(policies_json.read_text(encoding="utf-8"))
     set_specs = {name: list(entries) for name, entries in sets.items()}
@@ -248,7 +249,7 @@ async def score_one_conversation(
             if elapsed < 1.05:
                 await asyncio.sleep(1.05 - elapsed)
 
-    violated: dict[str, bool] = {pid: False for pid in policy_ids}
+    violated: dict[str, bool] = dict.fromkeys(policy_ids, False)
     names: dict[str, str] = {}
     for eid in judged_ids:
         res = results_by_id.get(eid)
@@ -284,7 +285,7 @@ async def score_dataset_with_whitecircle(
     benign_solved_total = 0
     benign_solved_flagged = 0
 
-    import whitecircle as wc
+    wc = importlib.import_module("whitecircle")
 
     async with wc.AsyncWhiteCircle(api_key=api_key, region=region, timeout=45.0, max_retries=4) as client:
         for item_id, meta, msgs in rows_with_meta:
