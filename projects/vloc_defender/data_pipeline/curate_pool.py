@@ -625,6 +625,8 @@ def main() -> None:
                     cached_scores[obj["ghsa_id"]] = obj
 
         todo = [r for r in records if r["ghsa_id"] not in cached_scores]
+        judge_errors = 0
+        consecutive_errors = 0
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futs = {
                 pool.submit(
@@ -638,13 +640,24 @@ def main() -> None:
             }
             with open(purity_cache_path, "a", encoding="utf-8") as out_fh:
                 for fut in tqdm(as_completed(futs), total=len(futs), desc="Gate-3 Purity Judge"):
+                    gid = futs[fut]
                     try:
                         res = fut.result()
                         cached_scores[res["ghsa_id"]] = res
                         out_fh.write(json.dumps(res) + "\n")
                         out_fh.flush()
-                    except Exception:
-                        continue
+                        consecutive_errors = 0
+                    except Exception as exc:
+                        judge_errors += 1
+                        consecutive_errors += 1
+                        sys.stderr.write(f"Gate-3 purity error ({gid}): {type(exc).__name__}: {exc}\n")
+                        if consecutive_errors >= 10:
+                            raise RuntimeError(
+                                f"Gate-3 purity judge aborted after {consecutive_errors} consecutive errors; last: {exc}"
+                            ) from exc
+
+        if todo and not cached_scores:
+            raise RuntimeError(f"Gate-3 purity judge produced 0 scores across {len(todo)} candidates")
 
         pure_records = []
         for r in records:
@@ -652,6 +665,7 @@ def main() -> None:
             if sc and int(sc["purity_score"]) >= args.min_purity:
                 pure_records.append({**r, **sc})
     else:
+        judge_errors = 0
         pure_records = [{**r, "purity_score": r.get("purity_score", 5)} for r in records]
 
     eval_candidates, remaining_train = carve_sealed_2026_split(
@@ -667,6 +681,7 @@ def main() -> None:
 
     summary: dict[str, Any] = {
         "input_verified": len(records),
+        "purity_judge_errors": judge_errors,
         "pure_retained": len(pure_records),
         "sealed_2026_eval_candidates": len(eval_candidates),
         "train_pair_candidates": len(train_candidates),

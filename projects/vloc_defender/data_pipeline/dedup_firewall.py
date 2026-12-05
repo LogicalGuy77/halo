@@ -74,6 +74,20 @@ def is_changelog_or_advisory_doc(path: str) -> bool:
     )
 
 
+def _redact_new_advisory_ids(pre_bytes: bytes | None, post_bytes: bytes) -> tuple[bytes, int]:
+    pre_ids = {m.group(0).lower() for m in ADVISORY_ID_BYTES_RE.finditer(pre_bytes or b"")}
+    replaced = 0
+
+    def _replace(match: re.Match[bytes]) -> bytes:
+        nonlocal replaced
+        if match.group(0).lower() in pre_ids:
+            return match.group(0)
+        replaced += 1
+        return b"issue"
+
+    return ADVISORY_ID_BYTES_RE.sub(_replace, post_bytes), replaced
+
+
 def scrub_post_push_shortcuts(
     pre_entries: dict[str, bytes],
     post_entries: dict[str, bytes],
@@ -92,10 +106,10 @@ def scrub_post_push_shortcuts(
             continue
 
         if pre_bytes != post_bytes and b"\x00" not in post_bytes[:4096]:
-            new_bytes, count = ADVISORY_ID_BYTES_RE.subn(b"SEC-ADVISORY", post_bytes)
-            if count > 0:
+            new_bytes, replaced_here = _redact_new_advisory_ids(pre_bytes, post_bytes)
+            if replaced_here > 0:
                 redacted_files += 1
-                redacted_matches += count
+                redacted_matches += replaced_here
                 scrubbed[path] = new_bytes
                 continue
 

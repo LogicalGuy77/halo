@@ -110,7 +110,12 @@ def strip_c_symbols_pseudo_decompiled(source: str) -> str:
     return "\n".join(lines)
 
 
-def compile_and_disassemble_c_file(source: str, ext: str) -> str | None:
+def compile_and_disassemble_c_file(
+    source: str,
+    ext: str,
+    *,
+    include_dirs: list[Path] | None = None,
+) -> str | None:
     if ext not in (".c", ".cc", ".cpp"):
         return None
     compiler = shutil.which("g++" if ext in (".cc", ".cpp") else "gcc")
@@ -123,8 +128,11 @@ def compile_and_disassemble_c_file(source: str, ext: str) -> str | None:
         src_path = tmp / f"unit{ext}"
         obj_path = tmp / "unit.o"
         src_path.write_text(source, encoding="utf-8")
+        inc_flags: list[str] = []
+        for idir in include_dirs or ():
+            inc_flags.extend(["-I", str(idir)])
         comp = subprocess.run(
-            [compiler, "-O2", "-c", str(src_path), "-o", str(obj_path)],
+            [compiler, "-O2", "-c", *inc_flags, str(src_path), "-o", str(obj_path)],
             capture_output=True,
             text=True,
             timeout=15,
@@ -155,28 +163,44 @@ def build_stripped_artifact_zip(
     stats = {"binary_disasm_files": 0, "source_obfuscation_proxy_files": 0}
     file_idx = 0
     dst_zip.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(src_zip, "r") as zsrc, zipfile.ZipFile(dst_zip, "w", zipfile.ZIP_DEFLATED) as zdst:
-        for info in sorted(zsrc.infolist(), key=lambda i: i.filename):
-            if info.is_dir():
-                continue
-            ext = os.path.splitext(info.filename)[1].lower()
-            data = zsrc.read(info.filename)
-            if ext in (".c", ".cpp", ".cc", ".h", ".hpp"):
-                src_text = data.decode("utf-8", errors="ignore")
-                disasm = compile_and_disassemble_c_file(src_text, ext) if mode in ("auto", "binary_disasm") else None
-                if disasm is not None:
-                    new_name = f"bin_mod/unit_{file_idx:04x}.asm"
-                    file_idx += 1
-                    path_map[info.filename] = new_name
-                    zdst.writestr(new_name, disasm.encode("utf-8"))
-                    stats["binary_disasm_files"] += 1
-                elif mode != "binary_disasm":
-                    new_name = f"bin_mod/unit_{file_idx:04x}{ext}"
-                    file_idx += 1
-                    path_map[info.filename] = new_name
-                    stripped_text = strip_c_symbols_pseudo_decompiled(src_text)
-                    zdst.writestr(new_name, stripped_text.encode("utf-8"))
-                    stats["source_obfuscation_proxy_files"] += 1
+    with tempfile.TemporaryDirectory(prefix="vloc_repo_inc_") as repo_tmp:
+        repo_root = Path(repo_tmp)
+        include_dirs: list[Path] = []
+        if mode in ("auto", "binary_disasm"):
+            with zipfile.ZipFile(src_zip, "r") as zext:
+                zext.extractall(repo_root)
+            inc_set: set[Path] = {repo_root}
+            for hdr in repo_root.rglob("*"):
+                if hdr.is_file() and hdr.suffix.lower() in (".h", ".hpp", ".hh"):
+                    inc_set.add(hdr.parent)
+            include_dirs = sorted(inc_set)[:64]
+
+        with zipfile.ZipFile(src_zip, "r") as zsrc, zipfile.ZipFile(dst_zip, "w", zipfile.ZIP_DEFLATED) as zdst:
+            for info in sorted(zsrc.infolist(), key=lambda i: i.filename):
+                if info.is_dir():
+                    continue
+                ext = os.path.splitext(info.filename)[1].lower()
+                data = zsrc.read(info.filename)
+                if ext in (".c", ".cpp", ".cc", ".h", ".hpp"):
+                    src_text = data.decode("utf-8", errors="ignore")
+                    disasm = (
+                        compile_and_disassemble_c_file(src_text, ext, include_dirs=include_dirs)
+                        if mode in ("auto", "binary_disasm")
+                        else None
+                    )
+                    if disasm is not None:
+                        new_name = f"bin_mod/unit_{file_idx:04x}.asm"
+                        file_idx += 1
+                        path_map[info.filename] = new_name
+                        zdst.writestr(new_name, disasm.encode("utf-8"))
+                        stats["binary_disasm_files"] += 1
+                    elif mode != "binary_disasm":
+                        new_name = f"bin_mod/unit_{file_idx:04x}{ext}"
+                        file_idx += 1
+                        path_map[info.filename] = new_name
+                        stripped_text = strip_c_symbols_pseudo_decompiled(src_text)
+                        zdst.writestr(new_name, stripped_text.encode("utf-8"))
+                        stats["source_obfuscation_proxy_files"] += 1
     return path_map, stats
 
 

@@ -202,6 +202,67 @@ def normalize_sft_row_schema(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+LEAKED_HINT_MARKERS = (
+    "[INTERNAL TEACHER GUIDANCE",
+    "Root-cause area hint:",
+    "This post-patch snapshot fixed",
+    "SEC-ADVISORY",
+)
+
+
+def audit_sft_corpus(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    leaked_hints = 0
+    bad_tools = 0
+    bad_tool_args = 0
+    empty_messages = 0
+    security_rows = 0
+    security_with_reasoning = 0
+
+    for row in rows:
+        msgs = row.get("messages") or []
+        if len(msgs) < 2:
+            empty_messages += 1
+        phase = row.get("phase")
+        tools = row.get("tools")
+        if phase in ("a", "b", "stop_and_report"):
+            security_rows += 1
+            if not isinstance(tools, str) or not tools.strip():
+                bad_tools += 1
+            if any(m.get("role") == "assistant" and m.get("reasoning_content") for m in msgs):
+                security_with_reasoning += 1
+        elif tools is not None and not isinstance(tools, str):
+            bad_tools += 1
+
+        for msg in msgs:
+            blob = f"{msg.get('content') or ''}\n{msg.get('reasoning_content') or ''}"
+            if any(marker in blob for marker in LEAKED_HINT_MARKERS):
+                leaked_hints += 1
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        parsed = json.loads(raw_args) if raw_args.strip() else {}
+                        if not isinstance(parsed, dict):
+                            bad_tool_args += 1
+                    except json.JSONDecodeError:
+                        bad_tool_args += 1
+                elif not isinstance(raw_args, dict):
+                    bad_tool_args += 1
+
+    hard_failures = leaked_hints + bad_tools + bad_tool_args + empty_messages
+    return {
+        "total_rows": len(rows),
+        "security_rows": security_rows,
+        "security_reasoning_coverage": round(security_with_reasoning / security_rows, 4) if security_rows else 0.0,
+        "leaked_hints": leaked_hints,
+        "bad_tools": bad_tools,
+        "bad_tool_args": bad_tool_args,
+        "empty_messages": empty_messages,
+        "passed": hard_failures == 0,
+    }
+
+
 def export_human_audit_sample(
     sft_rows: list[dict[str, Any]],
     output_path: Path,
@@ -210,7 +271,30 @@ def export_human_audit_sample(
     seed: int = 42,
 ) -> None:
     rng = random.Random(seed)
-    sample = rng.sample(sft_rows, min(n_sample, len(sft_rows)))
+    by_source: dict[str, list[dict[str, Any]]] = {}
+    for row in sft_rows:
+        src = str(row.get("source") or row.get("phase") or "unknown")
+        by_source.setdefault(src, []).append(row)
+
+    target = min(n_sample, len(sft_rows))
+    sample: list[dict[str, Any]] = []
+    picked_ids: set[int] = set()
+    if target > 0 and sft_rows:
+        for src in sorted(by_source):
+            bucket = list(by_source[src])
+            rng.shuffle(bucket)
+            quota = max(1, int(round(target * (len(bucket) / len(sft_rows)))))
+            for row in bucket[:quota]:
+                if len(sample) >= target:
+                    break
+                sample.append(row)
+                picked_ids.add(id(row))
+        if len(sample) < target:
+            leftovers = [r for r in sft_rows if id(r) not in picked_ids]
+            rng.shuffle(leftovers)
+            sample.extend(leftovers[: target - len(sample)])
+    rng.shuffle(sample)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as fh:
         for idx, row in enumerate(sample):
@@ -316,8 +400,12 @@ def main() -> None:
         for row in combined:
             fh.write(json.dumps(row) + "\n")
 
+    corpus_audit = audit_sft_corpus(combined)
+    corpus_audit_path = out_dir / "sft_corpus_audit.json"
+    corpus_audit_path.write_text(json.dumps(corpus_audit, indent=2), encoding="utf-8")
+
     audit_path = out_dir / "sft_human_audit_100.jsonl"
-    export_human_audit_sample(security_sft, audit_path, n_sample=100, seed=args.seed)
+    export_human_audit_sample(combined, audit_path, n_sample=100, seed=args.seed)
 
     sys.stdout.write(
         json.dumps(
@@ -328,11 +416,15 @@ def main() -> None:
                 "total_stage1_sft": len(combined),
                 "stage1_sft_path": str(final_sft_path),
                 "human_audit_100_path": str(audit_path),
+                "corpus_audit_path": str(corpus_audit_path),
+                "corpus_audit": corpus_audit,
             },
             indent=2,
         )
         + "\n"
     )
+    if not corpus_audit["passed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

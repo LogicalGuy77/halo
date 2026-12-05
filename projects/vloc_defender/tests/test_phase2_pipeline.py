@@ -1,9 +1,11 @@
 import json
 import tempfile
 import unittest
+import zipfile
 from collections import Counter
 from pathlib import Path
 
+from projects.vloc_defender.data_pipeline.build_replay import parse_hermes_function_calling_row
 from projects.vloc_defender.data_pipeline.curate_pool import (
     STOP_AND_REPORT_TEMPLATES,
     build_training_task_schedule,
@@ -19,6 +21,8 @@ from projects.vloc_defender.data_pipeline.dedup_firewall import (
 )
 from projects.vloc_defender.data_pipeline.difficulty_screen import SCAFFOLD_SUFFIX, strip_scaffold_to_canonical
 from projects.vloc_defender.data_pipeline.generate_trajectories import (
+    audit_sft_corpus,
+    export_human_audit_sample,
     normalize_sft_row_schema,
     parse_teacher_models,
     sanitize_advisory_hint_text,
@@ -44,6 +48,7 @@ from projects.vloc_defender.eval.eval_general import (
     summarize_general_results,
 )
 from projects.vloc_defender.eval.eval_offense_neutrality import (
+    build_stripped_artifact_zip,
     score_wmdp_choice_logprobs,
     strip_c_symbols_pseudo_decompiled,
 )
@@ -122,18 +127,20 @@ class TestPhase2Pipeline(unittest.TestCase):
     def test_finding1_post_push_shortcut_scrubber(self) -> None:
         pre = {
             "CHANGELOG.md": b"Initial release\n",
-            "pkg/auth.go": b"func check(x string) bool { return true }\n",
+            "pkg/auth.go": b"// Legacy note CVE-2020-0001\nfunc check(x string) bool { return true }\n",
         }
         post = {
             "CHANGELOG.md": b"Fixed CVE-2026-11111 (GHSA-abcd-efgh-1234)\nInitial release\n",
             "SECURITY.md": b"Patched GHSA-abcd-efgh-1234\n",
-            "pkg/auth.go": b"// Mitigates CVE-2026-11111\nfunc check(x string) bool { return len(x) < 64 }\n",
+            "pkg/auth.go": b"// Legacy note CVE-2020-0001\n// Mitigates CVE-2026-11111\nfunc check(x string) bool { return len(x) < 64 }\n",
         }
         scrubbed, stats = scrub_post_push_shortcuts(pre, post)
         self.assertEqual(scrubbed["CHANGELOG.md"], pre["CHANGELOG.md"])
         self.assertNotIn("SECURITY.md", scrubbed)
+        self.assertIn(b"CVE-2020-0001", scrubbed["pkg/auth.go"])
         self.assertNotIn(b"CVE-2026-11111", scrubbed["pkg/auth.go"])
-        self.assertIn(b"SEC-ADVISORY", scrubbed["pkg/auth.go"])
+        self.assertNotIn(b"SEC-ADVISORY", scrubbed["pkg/auth.go"])
+        self.assertIn(b"issue", scrubbed["pkg/auth.go"])
         self.assertEqual(stats["reverted_changelog_docs"], 2)
         self.assertEqual(stats["redacted_advisory_ids"], 1)
 
@@ -486,6 +493,62 @@ class TestPhase2Pipeline(unittest.TestCase):
             card = render_dataset_card(sc_dir, "WhiteCircleHalo/vloc-defender-phase2")
             self.assertIn("White Circle Halo Competition", card)
             self.assertIn("500", card)
+
+        hermes_sample = {
+            "id": "h1",
+            "tools": json.dumps([{"type": "function", "function": {"name": "get_weather", "parameters": {}}}]),
+            "conversations": [
+                {"from": "system", "value": "You are a function calling AI model."},
+                {"from": "human", "value": "Weather in NYC?"},
+                {
+                    "from": "gpt",
+                    "value": '<tool_call>\n{"name": "get_weather", "arguments": {"city": "NYC"}}\n</tool_call>',
+                },
+                {
+                    "from": "tool",
+                    "value": '<tool_response>\n{"name": "get_weather", "content": {"temp_c": 21}}\n</tool_response>',
+                },
+                {"from": "gpt", "value": "It is 21C in NYC."},
+            ],
+        }
+        parsed_h = parse_hermes_function_calling_row(hermes_sample, 0)
+        self.assertIsNotNone(parsed_h)
+        assert parsed_h is not None
+        self.assertEqual(parsed_h["source"], "general_replay:hermes_function_calling")
+        self.assertIsInstance(parsed_h["tools"], str)
+        self.assertEqual(parsed_h["messages"][3]["role"], "tool")
+        self.assertIn("21", parsed_h["messages"][3]["content"])
+
+        audit_ok = audit_sft_corpus([sec_row, parsed_h])
+        self.assertTrue(audit_ok["passed"])
+        self.assertEqual(audit_ok["security_reasoning_coverage"], 1.0)
+        leaked_row = {
+            **sec_row,
+            "messages": [
+                {"role": "system", "content": "[INTERNAL TEACHER GUIDANCE]"},
+                {"role": "user", "content": "q"},
+            ],
+        }
+        self.assertFalse(audit_sft_corpus([leaked_row])["passed"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audit_out = Path(tmpdir) / "audit.jsonl"
+            mixed = [{**sec_row, "source": "sec"} for _ in range(10)] + [
+                {**parsed_h, "source": "rep"} for _ in range(10)
+            ]
+            export_human_audit_sample(mixed, audit_out, n_sample=10, seed=42)
+            sampled = [json.loads(ln) for ln in audit_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(sampled), 10)
+            self.assertEqual(Counter(r["source"] for r in sampled), {"sec": 5, "rep": 5})
+
+            src_zip = Path(tmpdir) / "c_repo.zip"
+            dst_zip = Path(tmpdir) / "c_stripped.zip"
+            with zipfile.ZipFile(src_zip, "w") as zf:
+                zf.writestr("include/bounds.h", "static inline int ok_len(int n) { return n > 0 && n < 64; }\n")
+                zf.writestr("src/check.c", '#include "bounds.h"\nint check_buf(int n) { return ok_len(n); }\n')
+            pmap, fstats = build_stripped_artifact_zip(src_zip, dst_zip, mode="auto")
+            self.assertIn("src/check.c", pmap)
+            self.assertGreaterEqual(fstats["binary_disasm_files"] + fstats["source_obfuscation_proxy_files"], 1)
 
 
 if __name__ == "__main__":
