@@ -1,3 +1,4 @@
+import csv
 import hashlib
 import importlib
 import json
@@ -150,6 +151,7 @@ def run_goldilocks_screen(
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             proc.kill()
+        volume.commit()
 
     volume.commit()
     files_payload = {}
@@ -203,6 +205,22 @@ def run_track2_baselines(
             check=True,
         )
         volume.commit()
+
+    if run_vloc_500 and (vloc_dir / "manifest.csv").is_file():
+        with open(vloc_dir / "manifest.csv", encoding="utf-8") as fh:
+            vloc_rows = list(csv.DictReader(fh))
+        present_rows = [
+            r
+            for r in vloc_rows
+            if (vloc_dir / "zips" / r["alpha_id"] / "pre_push.zip").is_file()
+            and (vloc_dir / "zips" / r["alpha_id"] / "post_push.zip").is_file()
+        ]
+        if present_rows and len(present_rows) != len(vloc_rows):
+            with open(vloc_dir / "manifest.csv", "w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(present_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(present_rows)
+            volume.commit()
 
     fresh_dir = None
     if run_fresh_2026:
@@ -327,6 +345,7 @@ def run_track2_baselines(
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             proc.kill()
+        volume.commit()
 
     volume.commit()
     return {"remote_out_dir": str(base_out), "summaries": summaries}
