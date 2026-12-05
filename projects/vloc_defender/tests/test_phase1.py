@@ -90,8 +90,14 @@ class TestPhase1Harness(unittest.TestCase):
                 ws_cat = sb.exec("cat /workspace/repo/src/auth.py")
                 self.assertIn("def verify(sig):", ws_cat)
 
+                chained = sb.exec("ls -la /workspace/repo/ && cat /workspace/repo/src/auth.py 2>/dev/null | head -5")
+                self.assertIn("def verify(sig):", chained)
+
                 denied = sb.exec("cat /etc/passwd")
                 self.assertTrue(denied.startswith("ERROR: Command rejected"))
+
+                denied_rm = sb.exec("rm -rf src")
+                self.assertTrue(denied_rm.startswith("ERROR: Command rejected"))
 
     def test_scoring_exact_parity(self) -> None:
         gt = filter_ground_truth(["src/auth.py", "tests/test_auth.py", "README.md"])

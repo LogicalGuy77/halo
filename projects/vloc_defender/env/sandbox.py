@@ -1,3 +1,4 @@
+import functools
 import os
 import re
 import shlex
@@ -117,7 +118,9 @@ DENIED_PATTERNS = (
 )
 
 PERMISSIVE_DENIED_PATTERNS = (
-    r"\b(?:python|python3|bash|sh|zsh|dash|node|perl|ruby|curl|wget|nc|ncat|ssh|scp|git)\b",
+    r"\b(?:python|python3|bash|sh|zsh|dash|node|perl|ruby|curl|wget|nc|ncat|ssh|scp|git|rm|mv|cp|chmod|chown|touch|mkdir|tee|dd)\b",
+    r"\$\(",
+    r"`",
     r"\bsed\b[^\n|;&]*\s-i",
     r"\bfind\b[^\n|;&]*-(?:exec|execdir|delete|ok|fprint)",
     r"(?<![2&])>{1,2}\s*(?!/dev/null\b)",
@@ -207,6 +210,22 @@ def _rewrite_workspace_paths(cmd: str) -> str:
     return rewritten
 
 
+@functools.lru_cache(maxsize=1)
+def _resolve_working_bwrap() -> str | None:
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return None
+    try:
+        probe = subprocess.run(
+            [bwrap, "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "/bin/true"],
+            capture_output=True,
+            timeout=5,
+        )
+        return bwrap if probe.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 class RepoSandbox:
     def __init__(
         self,
@@ -220,8 +239,8 @@ class RepoSandbox:
         self.zip_path = Path(zip_path)
         self.timeout = timeout
         self.default_max_chars = default_max_chars
-        self.bwrap_path = shutil.which("bwrap") if use_bwrap else None
-        self.permissive = bool(permissive and self.bwrap_path)
+        self.bwrap_path = _resolve_working_bwrap() if use_bwrap else None
+        self.permissive = bool(permissive)
         self.rejected_calls = 0
         self._tmpdir: tempfile.TemporaryDirectory | None = None
         self.repo_dir: Path | None = None
