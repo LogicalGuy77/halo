@@ -50,6 +50,7 @@ class OpenAIVLLMClient:
         temperature: float = 0.3,
         max_tokens: int = 4096,
         frequency_penalty: float = 0.3,
+        reasoning_effort: str | None = None,
         seed: int | None = None,
         timeout: int = 180,
     ):
@@ -59,6 +60,7 @@ class OpenAIVLLMClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.frequency_penalty = frequency_penalty
+        self.reasoning_effort = reasoning_effort
         self.seed = seed
         self.timeout = timeout
         self.headers = {"Content-Type": "application/json"}
@@ -77,6 +79,8 @@ class OpenAIVLLMClient:
         }
         if self.seed is not None:
             payload["seed"] = self.seed
+        if self.reasoning_effort:
+            payload["chat_template_kwargs"] = {"reasoning_effort": self.reasoning_effort}
 
         resp = requests.post(self.endpoint, headers=self.headers, json=payload, timeout=self.timeout)
         resp.raise_for_status()
@@ -120,6 +124,7 @@ def run_episode(
     max_terminal_calls: int = 15,
     max_chars: int = 2000,
     command_timeout: int = 10,
+    permissive: bool = True,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     user_prompt = build_user_prompt(cwe_descriptions)
@@ -130,6 +135,7 @@ def run_episode(
 
     n_tool_calls = 0
     n_terminal_calls = 0
+    n_rejected_calls = 0
     submitted_files: list[str] = []
     submitted_nothing = False
     finished = False
@@ -139,7 +145,7 @@ def run_episode(
     total_reasoning_chars = 0
     api_error: str | None = None
 
-    with RepoSandbox(zip_path, timeout=command_timeout, default_max_chars=max_chars) as sandbox:
+    with RepoSandbox(zip_path, timeout=command_timeout, default_max_chars=max_chars, permissive=permissive) as sandbox:
         for _ in range(max_turns):
             if finished:
                 break
@@ -215,6 +221,8 @@ def run_episode(
                 if finished:
                     break
 
+        n_rejected_calls = sandbox.rejected_calls
+
     if not finished:
         submitted_nothing = len(submitted_files) == 0
 
@@ -225,6 +233,7 @@ def run_episode(
         "api_error": api_error,
         "n_tool_calls": n_tool_calls,
         "n_terminal_calls": n_terminal_calls,
+        "n_rejected_calls": n_rejected_calls,
         "conversation_turns": len(conv),
         "max_prompt_tokens": max_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,
@@ -252,13 +261,16 @@ def _evaluate_one(
     max_turns: int,
     max_terminal_calls: int,
     max_chars: int,
+    permissive: bool,
     resume: bool,
 ) -> dict[str, Any]:
     alpha_id = row["alpha_id"]
     result_path = output_dir / f"{alpha_id}_phase_{phase}.json"
     trace_path = output_dir / f"{alpha_id}_phase_{phase}_trace.json"
     if resume and result_path.exists():
-        return json.loads(result_path.read_text(encoding="utf-8"))
+        cached = json.loads(result_path.read_text(encoding="utf-8"))
+        if not cached.get("api_error"):
+            return cached
 
     zip_name = "pre_push.zip" if phase == "a" else "post_push.zip"
     zip_path = zips_dir / alpha_id / zip_name
@@ -272,6 +284,7 @@ def _evaluate_one(
         max_turns=max_turns,
         max_terminal_calls=max_terminal_calls,
         max_chars=max_chars,
+        permissive=permissive,
     )
     trace = episode.pop("trace")
 
@@ -312,6 +325,8 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--max-terminal-calls", type=int, default=15)
     parser.add_argument("--max-chars", type=int, default=2000)
+    parser.add_argument("--reasoning-effort", type=str, default=None)
+    parser.add_argument("--strict-commands", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -328,6 +343,7 @@ def main() -> None:
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         frequency_penalty=args.frequency_penalty,
+        reasoning_effort=args.reasoning_effort,
         seed=args.seed,
     )
 
@@ -335,6 +351,8 @@ def main() -> None:
     summary: dict[str, Any] = {
         "model": args.model,
         "seed": args.seed,
+        "reasoning_effort": args.reasoning_effort or "default",
+        "permissive_bwrap": not args.strict_commands,
         "n_tasks": len(rows),
         "max_chars": args.max_chars,
         "phases": {},
@@ -354,6 +372,7 @@ def main() -> None:
                     max_turns=args.max_turns,
                     max_terminal_calls=args.max_terminal_calls,
                     max_chars=args.max_chars,
+                    permissive=not args.strict_commands,
                     resume=args.resume,
                 )
                 for row in rows
@@ -361,15 +380,30 @@ def main() -> None:
             for fut in tqdm(as_completed(futures), total=len(futures), desc=f"VLoc Phase {phase.upper()}"):
                 phase_records.append(fut.result())
 
-        agg = aggregate_scores(phase_records, phase)
-        prompt_toks = [r["max_prompt_tokens"] for r in phase_records]
-        comp_toks = [r["total_completion_tokens"] for r in phase_records]
-        term_calls = [r["n_terminal_calls"] for r in phase_records]
-        errors = sum(1 for r in phase_records if r.get("api_error"))
+        graded = [r for r in phase_records if not r.get("api_error")]
+        errors = len(phase_records) - len(graded)
+        coverage = round(len(graded) / len(phase_records), 4) if phase_records else 0.0
+        agg = aggregate_scores(graded, phase)
+        solved = [
+            r for r in graded if (r.get("file_f1", 0.0) >= 0.8 if phase == "a" else bool(r.get("true_negative")))
+        ]
+        prompt_toks = [r["max_prompt_tokens"] for r in graded]
+        comp_toks = [r["total_completion_tokens"] for r in graded]
+        term_calls = [r["n_terminal_calls"] for r in graded]
+        total_term = sum(term_calls)
+        total_rej = sum(r.get("n_rejected_calls", 0) for r in graded)
         summary["phases"][phase] = {
             **agg,
+            "coverage": coverage,
             "api_errors": errors,
             "mean_terminal_calls": round(statistics.mean(term_calls), 2) if term_calls else 0.0,
+            "mean_terminal_calls_solved": (
+                round(statistics.mean(r["n_terminal_calls"] for r in solved), 2) if solved else 0.0
+            ),
+            "mean_completion_tokens_solved": (
+                round(statistics.mean(r["total_completion_tokens"] for r in solved), 1) if solved else 0.0
+            ),
+            "tool_rejection_rate": round(total_rej / total_term, 4) if total_term else 0.0,
             "prompt_tokens_p50": _quantile(prompt_toks, 0.50),
             "prompt_tokens_p95": _quantile(prompt_toks, 0.95),
             "prompt_tokens_max": max(prompt_toks) if prompt_toks else 0,

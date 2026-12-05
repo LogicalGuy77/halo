@@ -116,6 +116,13 @@ DENIED_PATTERNS = (
     r"\bfind\b[^\n|]*-(?:exec|execdir|delete|ok|fprint)",
 )
 
+PERMISSIVE_DENIED_PATTERNS = (
+    r"\b(?:python|python3|bash|sh|zsh|dash|node|perl|ruby|curl|wget|nc|ncat|ssh|scp|git)\b",
+    r"\bsed\b[^\n|;&]*\s-i",
+    r"\bfind\b[^\n|;&]*-(?:exec|execdir|delete|ok|fprint)",
+    r"(?<![2&])>{1,2}\s*(?!/dev/null\b)",
+)
+
 SAFE_PATH_ENV = "/usr/local/bin:/usr/bin:/bin"
 
 
@@ -130,7 +137,7 @@ def build_user_prompt(cwe_descriptions: list[str]) -> str:
     )
 
 
-def _has_disallowed_path(segment: str) -> str | None:
+def _has_disallowed_path(segment: str, *, allow_dev_null: bool = False) -> str | None:
     try:
         tokens = shlex.split(segment)
     except ValueError:
@@ -138,21 +145,34 @@ def _has_disallowed_path(segment: str) -> str | None:
     for token in tokens[1:]:
         if token.startswith("-"):
             continue
-        if ".." in Path(token).parts:
+        cleaned = token.lstrip("012&>")
+        if allow_dev_null and cleaned == "/dev/null":
+            continue
+        if ".." in Path(cleaned).parts:
             return f"path traversal not allowed: {token}"
-        if token.startswith("/") and not (token == "/workspace/repo" or token.startswith("/workspace/repo/")):
+        if cleaned.startswith("/") and not (cleaned == "/workspace/repo" or cleaned.startswith("/workspace/repo/")):
             return f"absolute path outside /workspace/repo not allowed: {token}"
     return None
 
 
-def validate_command(cmd: str) -> tuple[bool, str]:
+def validate_command(cmd: str, *, permissive: bool = False) -> tuple[bool, str]:
     stripped = cmd.strip()
     if not stripped:
         return False, "empty command"
 
-    for pattern in DENIED_PATTERNS:
+    patterns = PERMISSIVE_DENIED_PATTERNS if permissive else DENIED_PATTERNS
+    for pattern in patterns:
         if re.search(pattern, stripped):
             return False, f"denied pattern: {pattern}"
+
+    if permissive:
+        for segment in (part.strip() for part in re.split(r"\|\||&&|[|;]", stripped)):
+            if not segment:
+                continue
+            path_err = _has_disallowed_path(segment, allow_dev_null=True)
+            if path_err:
+                return False, path_err
+        return True, "ok"
 
     for segment in (part.strip() for part in stripped.split("|")):
         if not segment:
@@ -188,11 +208,21 @@ def _rewrite_workspace_paths(cmd: str) -> str:
 
 
 class RepoSandbox:
-    def __init__(self, zip_path: str | Path, *, timeout: int = 10, default_max_chars: int = 2000, use_bwrap: bool = True):
+    def __init__(
+        self,
+        zip_path: str | Path,
+        *,
+        timeout: int = 10,
+        default_max_chars: int = 2000,
+        use_bwrap: bool = True,
+        permissive: bool = True,
+    ):
         self.zip_path = Path(zip_path)
         self.timeout = timeout
         self.default_max_chars = default_max_chars
         self.bwrap_path = shutil.which("bwrap") if use_bwrap else None
+        self.permissive = bool(permissive and self.bwrap_path)
+        self.rejected_calls = 0
         self._tmpdir: tempfile.TemporaryDirectory | None = None
         self.repo_dir: Path | None = None
 
@@ -251,8 +281,9 @@ class RepoSandbox:
         return ["/bin/bash", "-c", _rewrite_workspace_paths(command)], self.repo_dir
 
     def exec(self, command: str, max_chars: int | None = None) -> str:
-        ok, reason = validate_command(command)
+        ok, reason = validate_command(command, permissive=self.permissive)
         if not ok:
+            self.rejected_calls += 1
             return f"ERROR: Command rejected — {reason}"
 
         cap = self.default_max_chars if max_chars is None else max(100, min(int(max_chars), self.default_max_chars))

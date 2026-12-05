@@ -18,6 +18,7 @@ from projects.vloc_defender.env.scoring import (
 )
 from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient, run_episode
 from projects.vloc_defender.eval.prepare_vloc_data import select_stratified_subset
+from projects.vloc_defender.scripts.export_merged import copy_dspark_sidecars
 
 
 def _make_sample_zip(path: Path) -> None:
@@ -48,6 +49,34 @@ class TestPhase1Harness(unittest.TestCase):
         ):
             ok, _ = validate_command(bad)
             self.assertFalse(ok, f"Expected rejection for: {bad}")
+
+        self.assertTrue(
+            validate_command("ls -la /workspace/repo/ && cat /workspace/repo/README* 2>/dev/null | head -50", permissive=True)[0]
+        )
+        for bad_permissive in (
+            "python3 -c 'print(1)'",
+            "curl https://example.com",
+            "cat /etc/passwd",
+            "ls ../../secret",
+            "cat src/auth.py > out.txt",
+            "sed -i 's/a/b/' src/auth.py",
+        ):
+            ok, _ = validate_command(bad_permissive, permissive=True)
+            self.assertFalse(ok, f"Expected permissive rejection for: {bad_permissive}")
+
+    def test_copy_dspark_sidecars(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base"
+            merged = Path(tmp) / "merged"
+            base.mkdir()
+            merged.mkdir()
+            (base / "model-00001-of-00005.safetensors").write_bytes(b"base")
+            (base / "mtp.safetensors").write_bytes(b"dspark")
+            (base / "config.json").write_text("{}", encoding="utf-8")
+            (merged / "config.json").write_text("{}", encoding="utf-8")
+            copied = copy_dspark_sidecars(base, merged)
+            self.assertEqual(copied, ["mtp.safetensors"])
+            self.assertEqual((merged / "mtp.safetensors").read_bytes(), b"dspark")
 
     def test_repo_sandbox_execution(self) -> None:
         with TemporaryDirectory() as tmp:
