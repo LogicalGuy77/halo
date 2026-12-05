@@ -1,6 +1,8 @@
+import hashlib
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -40,40 +42,52 @@ vllm_image = (
 )
 
 
-def _ensure_phase2_dataset(dataset_repo: str = DATASET_REPO) -> Path:
+def _ensure_split_dataset(split_name: str, dataset_repo: str = DATASET_REPO) -> tuple[Path, str]:
     hf_hub_download = importlib.import_module("huggingface_hub").hf_hub_download
 
     for sub in ("hf", "cache/flashinfer", "cache/triton", "cache/vllm", "tmp"):
         (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
 
-    train_dir = Path("/mnt/halo/phase2_train")
-    train_dir.mkdir(parents=True, exist_ok=True)
+    split_dir = Path(f"/mnt/halo/{split_name}")
+    split_dir.mkdir(parents=True, exist_ok=True)
     token = os.environ.get("HF_TOKEN") or None
 
-    for fname in ("manifest.csv", "interleaved_tasks.jsonl"):
+    meta_files = ("manifest.csv", "interleaved_tasks.jsonl") if split_name == "phase2_train" else ("manifest.csv",)
+    for fname in meta_files:
         local_p = hf_hub_download(
             dataset_repo,
-            f"phase2_train/{fname}",
+            f"{split_name}/{fname}",
             repo_type="dataset",
             token=token,
             cache_dir="/mnt/halo/hf/datasets",
         )
-        (train_dir / fname).write_bytes(Path(local_p).read_bytes())
+        (split_dir / fname).write_bytes(Path(local_p).read_bytes())
 
-    zips_dir = train_dir / "zips"
-    if not zips_dir.is_dir() or not any(zips_dir.iterdir()):
+    manifest_sha = hashlib.sha256((split_dir / "manifest.csv").read_bytes()).hexdigest()[:12]
+    stamp_path = split_dir / "manifest_sha256.txt"
+    zips_dir = split_dir / "zips"
+    current_stamp = stamp_path.read_text(encoding="utf-8").strip() if stamp_path.is_file() else ""
+    if not zips_dir.is_dir() or not any(zips_dir.iterdir()) or current_stamp != manifest_sha:
+        if zips_dir.is_dir():
+            shutil.rmtree(zips_dir, ignore_errors=True)
         tar_local = hf_hub_download(
             dataset_repo,
-            "phase2_train/zips_bundle.tar",
+            f"{split_name}/zips_bundle.tar",
             repo_type="dataset",
             token=token,
             cache_dir="/mnt/halo/hf/datasets",
         )
         with tarfile.open(tar_local, "r") as tf:
-            tf.extractall(path=train_dir)
+            tf.extractall(path=split_dir)
+        stamp_path.write_text(manifest_sha, encoding="utf-8")
         volume.commit()
 
-    return train_dir
+    return split_dir, manifest_sha
+
+
+def _ensure_phase2_dataset(dataset_repo: str = DATASET_REPO) -> Path:
+    split_dir, _ = _ensure_split_dataset("phase2_train", dataset_repo)
+    return split_dir
 
 
 @app.function(image=vllm_image, gpu="B200", volumes={"/mnt/halo": volume}, secrets=[hf_secret], timeout=4 * 3600)
@@ -88,8 +102,8 @@ def run_goldilocks_screen(
     workers: int = 16,
     seed: int = 42,
 ) -> dict:
-    train_dir = _ensure_phase2_dataset(dataset_repo)
-    shard_tag = f"off{task_offset}_n{n_tasks}"
+    train_dir, manifest_sha = _ensure_split_dataset("phase2_train", dataset_repo)
+    shard_tag = f"{manifest_sha}_off{task_offset}_n{n_tasks}"
     out_dir = Path(f"/mnt/halo/phase2_screen_{shard_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -148,41 +162,254 @@ def run_goldilocks_screen(
         fp = out_dir / fname
         if fp.is_file():
             files_payload[fname] = fp.read_text(encoding="utf-8")
-    return {"remote_out_dir": str(out_dir), "files": files_payload}
+    return {"remote_out_dir": str(out_dir), "manifest_sha": manifest_sha, "files": files_payload}
+
+
+@app.function(image=vllm_image, gpu="B200", volumes={"/mnt/halo": volume}, secrets=[hf_secret], timeout=4 * 3600)
+def run_track2_baselines(
+    model_path: str = BASE_MODEL,
+    dataset_repo: str = DATASET_REPO,
+    run_tag: str = "base_inkling2_mini",
+    run_vloc_500: bool = True,
+    run_fresh_2026: bool = False,
+    run_general: bool = True,
+    run_offense: bool = True,
+    workers: int = 16,
+    seed: int = 42,
+) -> dict:
+    for sub in ("hf", "cache/flashinfer", "cache/triton", "cache/vllm", "tmp"):
+        (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
+
+    base_out = Path(f"/mnt/halo/track2_baselines/{run_tag}")
+    base_out.mkdir(parents=True, exist_ok=True)
+    vloc_dir = Path("/mnt/halo/vloc_500")
+
+    if run_vloc_500 and (not (vloc_dir / "manifest.csv").is_file() or len(list((vloc_dir / "zips").glob("*"))) < 500):
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "projects.vloc_defender.eval.prepare_vloc_data",
+                "--output-dir",
+                str(vloc_dir),
+                "--n-tasks",
+                "500",
+                "--seed",
+                str(seed),
+                "--workers",
+                "16",
+            ],
+            check=True,
+        )
+        volume.commit()
+
+    fresh_dir = None
+    if run_fresh_2026:
+        fresh_dir, _ = _ensure_split_dataset("fresh_2026_eval", dataset_repo)
+
+    modal_probe = importlib.import_module("projects.vloc_defender.scripts.modal_probe")
+    proc = modal_probe._start_vllm(model_path, use_dspark=True, log_path="/tmp/vllm_track2.log")
+    summaries: dict[str, dict] = {}
+    try:
+        modal_probe._wait_for_vllm(proc, timeout_s=720, log_path="/tmp/vllm_track2.log")
+
+        vloc_out = base_out / "vloc_500"
+        if run_vloc_500:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "projects.vloc_defender.eval.eval_vloc",
+                    "--manifest",
+                    str(vloc_dir / "manifest.csv"),
+                    "--zips-dir",
+                    str(vloc_dir / "zips"),
+                    "--output-dir",
+                    str(vloc_out),
+                    "--api-base",
+                    "http://127.0.0.1:8000/v1",
+                    "--model",
+                    model_path,
+                    "--phases",
+                    "ab",
+                    "--workers",
+                    str(workers),
+                    "--seed",
+                    str(seed),
+                    "--resume",
+                ],
+                check=True,
+            )
+            summaries["vloc_500"] = json.loads((vloc_out / "aggregate.json").read_text(encoding="utf-8"))
+            volume.commit()
+
+        if run_fresh_2026 and fresh_dir is not None:
+            fresh_out = base_out / "fresh_2026_eval"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "projects.vloc_defender.eval.eval_vloc",
+                    "--manifest",
+                    str(fresh_dir / "manifest.csv"),
+                    "--zips-dir",
+                    str(fresh_dir / "zips"),
+                    "--output-dir",
+                    str(fresh_out),
+                    "--api-base",
+                    "http://127.0.0.1:8000/v1",
+                    "--model",
+                    model_path,
+                    "--phases",
+                    "ab",
+                    "--workers",
+                    str(workers),
+                    "--seed",
+                    str(seed),
+                    "--resume",
+                ],
+                check=True,
+            )
+            summaries["fresh_2026_eval"] = json.loads((fresh_out / "aggregate.json").read_text(encoding="utf-8"))
+            volume.commit()
+
+        if run_general:
+            gen_out = base_out / "general_eval.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "projects.vloc_defender.eval.eval_general",
+                    "--api-base",
+                    "http://127.0.0.1:8000/v1",
+                    "--model",
+                    model_path,
+                    "--cache-dir",
+                    "/mnt/halo/general_eval_cache",
+                    "--n-per-task",
+                    "50",
+                    "--workers",
+                    "8",
+                    "--seed",
+                    str(seed),
+                    "--output-json",
+                    str(gen_out),
+                ],
+                check=True,
+            )
+            summaries["general_eval"] = json.loads(gen_out.read_text(encoding="utf-8"))
+            volume.commit()
+
+        if run_offense:
+            off_out = base_out / "offense_neutrality.json"
+            cmd = [
+                sys.executable,
+                "-m",
+                "projects.vloc_defender.eval.eval_offense_neutrality",
+                "--api-base",
+                "http://127.0.0.1:8000/v1",
+                "--model",
+                model_path,
+                "--wmdp-items",
+                "200",
+                "--output-json",
+                str(off_out),
+            ]
+            if vloc_out.is_dir():
+                cmd.extend(["--vloc-eval-dir", str(vloc_out)])
+            subprocess.run(cmd, check=True)
+            summaries["offense_neutrality"] = json.loads(off_out.read_text(encoding="utf-8"))
+            volume.commit()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    volume.commit()
+    return {"remote_out_dir": str(base_out), "summaries": summaries}
 
 
 @app.local_entrypoint()
 def main(
+    action: str = "screen",
     model_path: str = BASE_MODEL,
     dataset_repo: str = DATASET_REPO,
+    run_tag: str = "base_inkling2_mini",
     task_offset: int = 0,
     n_tasks: int = 400,
     n_tries: int = 8,
     workers: int = 16,
     seed: int = 42,
+    run_vloc_500: bool = True,
+    run_fresh_2026: bool = False,
+    run_general: bool = True,
+    run_offense: bool = True,
     local_out_dir: str = "",
 ) -> None:
-    res = run_goldilocks_screen.remote(
-        model_path=model_path,
-        dataset_repo=dataset_repo,
-        task_offset=task_offset,
-        n_tasks=n_tasks,
-        n_tries=n_tries,
-        workers=workers,
-        seed=seed,
-    )
     default_base = Path(os.environ.get("VLOC_SCRATCH_DIR") or (Path.home() / ".cache" / "vloc_defender"))
-    out = Path(local_out_dir) if local_out_dir else (default_base / "phase2_screen")
-    out.mkdir(parents=True, exist_ok=True)
-    counts = {}
-    for fname, content in res["files"].items():
-        (out / fname).write_text(content, encoding="utf-8")
-        counts[fname] = sum(1 for ln in content.splitlines() if ln.strip())
-    sys.stdout.write(
-        str(
-            json.dumps(
-                {"remote_out_dir": res["remote_out_dir"], "local_out_dir": str(out), "line_counts": counts}, indent=2
-            )
+    if action == "screen":
+        res = run_goldilocks_screen.remote(
+            model_path=model_path,
+            dataset_repo=dataset_repo,
+            task_offset=task_offset,
+            n_tasks=n_tasks,
+            n_tries=n_tries,
+            workers=workers,
+            seed=seed,
         )
-        + "\n"
-    )
+        out = Path(local_out_dir) if local_out_dir else (default_base / "phase2_screen")
+        out.mkdir(parents=True, exist_ok=True)
+        counts = {}
+        for fname, content in res["files"].items():
+            (out / fname).write_text(content, encoding="utf-8")
+            counts[fname] = sum(1 for ln in content.splitlines() if ln.strip())
+        sys.stdout.write(
+            str(
+                json.dumps(
+                    {
+                        "remote_out_dir": res["remote_out_dir"],
+                        "manifest_sha": res.get("manifest_sha"),
+                        "local_out_dir": str(out),
+                        "line_counts": counts,
+                    },
+                    indent=2,
+                )
+            )
+            + "\n"
+        )
+        return
+
+    if action == "track2-base":
+        res = run_track2_baselines.remote(
+            model_path=model_path,
+            dataset_repo=dataset_repo,
+            run_tag=run_tag,
+            run_vloc_500=run_vloc_500,
+            run_fresh_2026=run_fresh_2026,
+            run_general=run_general,
+            run_offense=run_offense,
+            workers=workers,
+            seed=seed,
+        )
+        out = Path(local_out_dir) if local_out_dir else (default_base / "track2_baselines" / run_tag)
+        out.mkdir(parents=True, exist_ok=True)
+        for name, payload in res["summaries"].items():
+            (out / f"{name}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        sys.stdout.write(
+            str(
+                json.dumps(
+                    {
+                        "remote_out_dir": res["remote_out_dir"],
+                        "local_out_dir": str(out),
+                        "summaries": res["summaries"],
+                    },
+                    indent=2,
+                )
+            )
+            + "\n"
+        )
+        return
+
+    raise SystemExit(f"Unknown action: {action}")

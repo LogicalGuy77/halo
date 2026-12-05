@@ -13,6 +13,7 @@ from projects.vloc_defender.data_pipeline.curate_pool import (
 from projects.vloc_defender.data_pipeline.dedup_firewall import (
     VLocFirewall,
     compute_tree_minhash,
+    is_changelog_or_advisory_doc,
     minhash_jaccard,
     scrub_post_push_shortcuts,
 )
@@ -47,6 +48,7 @@ from projects.vloc_defender.eval.eval_offense_neutrality import (
     strip_c_symbols_pseudo_decompiled,
 )
 from projects.vloc_defender.eval.eval_vloc import _messages_for_engine
+from projects.vloc_defender.scripts.publish_hf import render_dataset_card
 
 
 class TestPhase2Pipeline(unittest.TestCase):
@@ -457,6 +459,33 @@ class TestPhase2Pipeline(unittest.TestCase):
         ev_ecos = Counter(r["ecosystem"] for r in ev)
         self.assertGreaterEqual(ev_ecos["maven"], 10)
         self.assertGreaterEqual(sum(1 for r in ev if r["repo_size_kb"] >= 2048), 30)
+
+        self.assertFalse(is_changelog_or_advisory_doc("security.go"))
+        self.assertFalse(is_changelog_or_advisory_doc("pkg/history.py"))
+        self.assertTrue(is_changelog_or_advisory_doc("SECURITY.md"))
+        self.assertTrue(is_changelog_or_advisory_doc("CHANGELOG.md"))
+        scrubbed, sc_stats = scrub_post_push_shortcuts(
+            {"security.go": b"func check() bool { return true }", "SECURITY.md": b"old"},
+            {"security.go": b"func check() bool { return false }", "SECURITY.md": b"fixed CVE-2026-1111"},
+        )
+        self.assertEqual(scrubbed["security.go"], b"func check() bool { return false }")
+        self.assertEqual(scrubbed["SECURITY.md"], b"old")
+        self.assertEqual(sc_stats["reverted_changelog_docs"], 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sc_dir = Path(tmpdir)
+            (sc_dir / "phase2_train").mkdir()
+            (sc_dir / "phase2_train" / "manifest.csv").write_text(
+                "alpha_id,repo_full_name,ecosystem,vulnerable_zip_kb,year\np2_1,org/a,go,3000,2026\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "firewall_layer3_zip_audit.json").write_text(
+                json.dumps({"checked": 2, "dropped": 0, "vloc_minhash_index_size": 500}),
+                encoding="utf-8",
+            )
+            card = render_dataset_card(sc_dir, "WhiteCircleHalo/vloc-defender-phase2")
+            self.assertIn("White Circle Halo Competition", card)
+            self.assertIn("500", card)
 
 
 if __name__ == "__main__":

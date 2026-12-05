@@ -63,6 +63,8 @@ def normalize_repo_name(repo_full_name: str) -> str:
 
 def is_changelog_or_advisory_doc(path: str) -> bool:
     norm = path.replace("\\", "/").lower()
+    if posixpath.splitext(norm)[1] in CODE_EXTS:
+        return False
     if "/.changeset/" in f"/{norm}" or "/changelogs/" in f"/{norm}" or "/release-notes/" in f"/{norm}":
         return True
     stem = posixpath.splitext(posixpath.basename(norm))[0]
