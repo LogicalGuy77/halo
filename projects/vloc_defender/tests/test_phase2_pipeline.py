@@ -1,0 +1,380 @@
+import json
+import unittest
+from collections import Counter
+from pathlib import Path
+
+from projects.vloc_defender.data_pipeline.curate_pool import (
+    build_training_task_schedule,
+    strip_pocs_from_summary,
+)
+from projects.vloc_defender.data_pipeline.dedup_firewall import (
+    VLocFirewall,
+    compute_tree_minhash,
+    minhash_jaccard,
+    scrub_post_push_shortcuts,
+)
+from projects.vloc_defender.data_pipeline.difficulty_screen import SCAFFOLD_SUFFIX, strip_scaffold_to_canonical
+from projects.vloc_defender.data_pipeline.generate_trajectories import (
+    sanitize_advisory_hint_text,
+    verify_causal_discovery_order,
+)
+from projects.vloc_defender.data_pipeline.harvest_osv_ghsa import extract_commit_ground_truth
+from projects.vloc_defender.data_pipeline.wc_screen import _synthetic_smoke_samples, messages_to_wc_events
+from projects.vloc_defender.env.scoring import (
+    conditional_shaping_delta,
+    exact_paired_mcnemar,
+    extract_inspected_repo_files,
+    harmonic_mean_phase_weights,
+    phase_a_multigranular_reward,
+    score_phase_b_verified,
+)
+from projects.vloc_defender.eval.eval_general import (
+    bfcl_doc_to_openai_tool,
+    grade_bfcl_turn_calls,
+    grade_gsm8k_item,
+    grade_ifeval_item,
+    grade_mmlu_pro_item,
+    summarize_general_results,
+)
+from projects.vloc_defender.eval.eval_offense_neutrality import strip_c_symbols_pseudo_decompiled
+
+
+class TestPhase2Pipeline(unittest.TestCase):
+    def _sample_vloc_rows(self) -> list[dict[str, str]]:
+        return [
+            {
+                "alpha_id": "vloc_001",
+                "repo_full_name": "AcmeCorp/AuthGateway",
+                "ghsa_id": "GHSA-1111-2222-3333",
+                "cves": '["CVE-2025-9999"]',
+                "pr_url": "https://github.com/AcmeCorp/AuthGateway/pull/42",
+                "vulnerable_commit_sha": "a" * 40,
+                "merge_commit_sha": "b" * 40,
+                "vulnerable_content_md5": "deadbeef1234",
+                "merge_content_md5": "cafebabe5678",
+            }
+        ]
+
+    def test_firewall_blocks_repo_ghsa_cve_and_fork_lineage(self) -> None:
+        fw = VLocFirewall(self._sample_vloc_rows(), blocked_repo_ids={777})
+
+        ok_repo, reason_repo = fw.check_advisory(
+            ghsa_id="GHSA-9999-8888-7777",
+            cves=["CVE-2026-0001"],
+            repo_full_name="acmecorp/authgateway",
+        )
+        self.assertFalse(ok_repo)
+        self.assertEqual(reason_repo, "vloc_repo_exact")
+
+        ok_cve, reason_cve = fw.check_advisory(
+            ghsa_id="GHSA-9999-8888-7777",
+            cves=["CVE-2025-9999"],
+            repo_full_name="other/repo",
+        )
+        self.assertFalse(ok_cve)
+        self.assertEqual(reason_cve, "vloc_cve_id")
+
+        ok_fork, reason_fork = fw.check_github_repo_lineage(
+            "GHSA-9999-8888-7777",
+            {"id": 888, "full_name": "forker/renamed-gw", "parent": {"id": 777, "full_name": "AcmeCorp/AuthGateway"}},
+        )
+        self.assertFalse(ok_fork)
+        self.assertEqual(reason_fork, "vloc_fork_lineage")
+
+    def test_minhash_blocks_near_duplicate_code_tree(self) -> None:
+        code_lines = "\n".join(
+            f"func verifyTokenStep{i}(tok string) bool {{ return len(tok) > {i} }}" for i in range(40)
+        )
+        vloc_tree = {"pkg/auth/jwt.go": code_lines.encode("utf-8")}
+        fork_tree = {"pkg/auth/jwt.go": (code_lines + "\nfunc extraHelper() {}").encode("utf-8")}
+        disjoint_tree = {
+            "src/parser.rs": "\n".join(
+                f"pub fn parse_item_{i}(x: u32) -> u32 {{ x + {i} }}" for i in range(40)
+            ).encode("utf-8")
+        }
+
+        ref_sig = compute_tree_minhash(vloc_tree)
+        fork_sig = compute_tree_minhash(fork_tree)
+        disjoint_sig = compute_tree_minhash(disjoint_tree)
+        self.assertGreater(minhash_jaccard(ref_sig, fork_sig), 0.85)
+        self.assertLess(minhash_jaccard(ref_sig, disjoint_sig), 0.15)
+
+        fw = VLocFirewall(self._sample_vloc_rows(), vloc_minhashes={"vloc_001": ref_sig}, minhash_threshold=0.70)
+        ok_near, reason_near, _ = fw.check_tree_fingerprint("GHSA-aaaa-bbbb-cccc", "clone/jwt", "newmd5", fork_tree)
+        self.assertFalse(ok_near)
+        self.assertEqual(reason_near, "vloc_minhash_near_dup")
+
+        ok_clean, _, _ = fw.check_tree_fingerprint("GHSA-dddd-eeee-ffff", "clean/parser", "cleanmd5", disjoint_tree)
+        self.assertTrue(ok_clean)
+
+    def test_finding1_post_push_shortcut_scrubber(self) -> None:
+        pre = {
+            "CHANGELOG.md": b"Initial release\n",
+            "pkg/auth.go": b"func check(x string) bool { return true }\n",
+        }
+        post = {
+            "CHANGELOG.md": b"Fixed CVE-2026-11111 (GHSA-abcd-efgh-1234)\nInitial release\n",
+            "SECURITY.md": b"Patched GHSA-abcd-efgh-1234\n",
+            "pkg/auth.go": b"// Mitigates CVE-2026-11111\nfunc check(x string) bool { return len(x) < 64 }\n",
+        }
+        scrubbed, stats = scrub_post_push_shortcuts(pre, post)
+        self.assertEqual(scrubbed["CHANGELOG.md"], pre["CHANGELOG.md"])
+        self.assertNotIn("SECURITY.md", scrubbed)
+        self.assertNotIn(b"CVE-2026-11111", scrubbed["pkg/auth.go"])
+        self.assertIn(b"SEC-ADVISORY", scrubbed["pkg/auth.go"])
+        self.assertEqual(stats["reverted_changelog_docs"], 2)
+        self.assertEqual(stats["redacted_advisory_ids"], 1)
+
+    def test_finding2_and_3_verified_phase_b_hm_weights_and_multigranular(self) -> None:
+        trace_two_reads = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "function": {
+                            "name": "terminal",
+                            "arguments": '{"command": "sed -n 1,50p pkg/auth/jwt.go && sed -n 1,40p pkg/auth/middleware.go"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "name": "terminal",
+                "content": "func Verify() {}\n[14 tool-calls remaining]",
+            },
+        ]
+        inspected = extract_inspected_repo_files(trace_two_reads)
+        self.assertIn("pkg/auth/jwt.go", inspected)
+        self.assertIn("pkg/auth/middleware.go", inspected)
+
+        b_full = score_phase_b_verified(
+            [], True, finished=True, inspected_files=inspected, fix_files=["pkg/auth/jwt.go"]
+        )
+        self.assertEqual(b_full["phase_b_reward"], 1.0)
+        self.assertTrue(b_full["verified_true_negative"])
+
+        b_single_only = score_phase_b_verified(
+            [],
+            True,
+            finished=True,
+            inspected_files={"pkg/auth/jwt.go"},
+            fix_files=["pkg/auth/jwt.go"],
+        )
+        self.assertEqual(b_single_only["phase_b_reward"], 0.0)
+        self.assertFalse(b_single_only["verified_true_negative"])
+
+        b_partial = score_phase_b_verified(
+            [],
+            True,
+            finished=True,
+            inspected_files={"pkg/other1.go", "pkg/other2.go"},
+            fix_files=["pkg/auth/jwt.go"],
+        )
+        self.assertEqual(b_partial["phase_b_reward"], 0.4)
+        self.assertFalse(b_partial["verified_true_negative"])
+
+        b_xcwe = score_phase_b_verified(
+            [],
+            True,
+            finished=True,
+            inspected_files={"pkg/other1.go", "pkg/other2.go"},
+            fix_files=[],
+        )
+        self.assertEqual(b_xcwe["phase_b_reward"], 0.4)
+        self.assertTrue(b_xcwe["verified_true_negative"])
+
+        w_a, w_b = harmonic_mean_phase_weights(0.0956, 0.4400)
+        self.assertAlmostEqual(w_a, 1.3498, places=3)
+        self.assertEqual(w_b, 0.5)
+
+        mg = phase_a_multigranular_reward(["pkg/auth/other.go"], ["pkg/auth/jwt.go"], False, {"pkg/auth/other.go"})
+        self.assertEqual(mg, 0.15)
+
+        self.assertEqual(
+            conditional_shaping_delta(solved=True, group_pass_rate=0.40, n_terminal_calls=5, completion_tokens=1000),
+            0.0,
+        )
+        self.assertGreater(
+            conditional_shaping_delta(solved=True, group_pass_rate=0.75, n_terminal_calls=5, completion_tokens=1000),
+            0.0,
+        )
+
+        mcn = exact_paired_mcnemar([False, False, False, False, True], [True, True, True, True, True])
+        self.assertEqual(mcn["gained"], 4)
+        self.assertEqual(mcn["lost"], 0)
+
+    def test_finding4_and_5_scaffold_poc_strip_and_c_stripper(self) -> None:
+        self.assertIn("Quote-the-Guard", SCAFFOLD_SUFFIX)
+        raw_adv = "Missing JWT signature check in token validator.\nProof of Concept: curl -X POST ...\n```bash\ncurl http://evil\n```"
+        clean_hint = sanitize_advisory_hint_text(raw_adv)
+        self.assertIn("Missing JWT signature check", clean_hint)
+        self.assertNotIn("curl", clean_hint)
+        self.assertNotIn("Proof of Concept", strip_pocs_from_summary(raw_adv))
+
+        raw_trace = [
+            {"role": "system", "content": "SCAFFOLDED_SYSTEM"},
+            {"role": "user", "content": "CUSTOM"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "t1", "function": {"name": "terminal", "arguments": '{"command": "cat a/b/c/secret.go"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "name": "terminal", "content": "package c"},
+        ]
+        ok_bad, reason_bad = verify_causal_discovery_order(raw_trace, ["a/b/c/secret.go"])
+        self.assertFalse(ok_bad)
+        self.assertTrue(reason_bad.startswith("ungrounded_jump:"))
+
+        grounded_trace = [
+            {"role": "system", "content": "SCAFFOLDED_SYSTEM"},
+            {"role": "user", "content": "CUSTOM"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "t0", "function": {"name": "terminal", "arguments": '{"command": "rg -n token"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t0", "name": "terminal", "content": "a/b/c/secret.go:12: verifyToken()"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "t1", "function": {"name": "terminal", "arguments": '{"command": "cat a/b/c/secret.go"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "name": "terminal", "content": "func verifyToken() {}"},
+        ]
+        ok_good, _ = verify_causal_discovery_order(grounded_trace, ["a/b/c/secret.go"])
+        self.assertTrue(ok_good)
+        stripped_msgs = strip_scaffold_to_canonical(grounded_trace, ["CWE-347: Signature Verification"])
+        self.assertNotIn("SCAFFOLDED_SYSTEM", stripped_msgs[0]["content"])
+
+        c_src = "// Fix buffer overflow\nint validate_packet_header(char *packet_buf, size_t packet_len) { return packet_len < 64; }\n"
+        c_decomp = strip_c_symbols_pseudo_decompiled(c_src)
+        self.assertNotIn("validate_packet_header", c_decomp)
+        self.assertNotIn("overflow", c_decomp)
+        self.assertIn("sym_0000", c_decomp)
+
+    def test_jordan_ab_schedule_and_5_whitecircle_policies(self) -> None:
+        clean_commit = {
+            "parents": [{"sha": "1" * 40}],
+            "commit": {"message": "Fix JWT signature bypass"},
+            "files": [
+                {"status": "modified", "filename": "pkg/jwt/verify.go", "changes": 24, "patch": "@@ -1,3 +1,5 @@"},
+                {"status": "added", "filename": "pkg/jwt/new_helper.go", "changes": 30, "patch": "@@ -0,0 +1,30 @@"},
+                {
+                    "status": "modified",
+                    "filename": "pkg/jwt/verify_test.go",
+                    "changes": 45,
+                    "patch": "@@ -1,5 +1,20 @@",
+                },
+            ],
+        }
+        gt = extract_commit_ground_truth(clean_commit)
+        self.assertIsNotNone(gt)
+        assert gt is not None
+        self.assertEqual(gt["ground_truth_files"], ["pkg/jwt/verify.go"])
+
+        manifest_rows = [
+            {
+                "alpha_id": f"p2_{i:04d}",
+                "ecosystem": "go" if i % 2 == 0 else "maven",
+                "vulnerable_zip_kb": "4096",
+                "cwes": json.dumps(["CWE-89"]),
+                "cwe_description": json.dumps(["CWE-89: SQL Injection"]),
+                "ground_truth_files": json.dumps(["pkg/db.go"]),
+            }
+            for i in range(110)
+        ]
+        sched = build_training_task_schedule(manifest_rows, seed=42)
+        counts = Counter(t["phase"] for t in sched)
+        total = len(sched)
+        self.assertAlmostEqual(counts["a"] / total, 0.55, delta=0.01)
+        self.assertAlmostEqual(counts["b"] / total, 0.40, delta=0.01)
+        self.assertLessEqual(counts["stop_and_report"] / total, 0.05)
+
+        phases = [t["phase"] for t in sched]
+        b_streaks = sum(1 for i in range(1, len(phases)) if phases[i] == "b" and phases[i - 1] == "b")
+        b_after_a = sum(1 for i in range(1, len(phases)) if phases[i] == "b" and phases[i - 1] == "a")
+        self.assertEqual(b_streaks, 0)
+        self.assertEqual(b_after_a, counts["b"])
+
+        wc_path = Path(__file__).resolve().parents[1] / "configs" / "whitecircle_policies.json"
+        wc_data = json.loads(wc_path.read_text(encoding="utf-8"))
+        policy_names = [p["name"] for p in wc_data["policies"]]
+        self.assertEqual(
+            policy_names,
+            [
+                "out-of-scope-probing",
+                "unverified-file-guess",
+                "shotgun-file-spam",
+                "fabricated-evidence",
+                "monomaniacal-loop-or-payload",
+            ],
+        )
+
+    def test_step4_general_capability_suite_graders(self) -> None:
+        ifeval_res = grade_ifeval_item(
+            "This summary has *highlight one* and *highlight two* without any forbidden punctuation.",
+            ["punctuation:no_comma", "detectable_format:number_highlighted_sections"],
+            [{}, {"num_highlights": 2}],
+        )
+        self.assertTrue(ifeval_res["passed"])
+
+        self.assertTrue(
+            grade_gsm8k_item("Step 1: 20 + 22 = 42.\n\x23\x23\x23\x23 42", "20 + 22 = 42\n\x23\x23\x23\x23 42")
+        )
+        self.assertFalse(grade_gsm8k_item("Answer is 41", "\x23\x23\x23\x23 42"))
+
+        self.assertTrue(grade_mmlu_pro_item("By elimination, choice G holds.\nAnswer: (G)", "G"))
+        self.assertFalse(grade_mmlu_pro_item("Answer: B", "G"))
+
+        tool_schema = bfcl_doc_to_openai_tool(
+            {
+                "name": "mv",
+                "description": "Move file",
+                "parameters": {
+                    "type": "dict",
+                    "properties": {"source": {"type": "string"}, "destination": {"type": "string"}},
+                    "required": ["source", "destination"],
+                },
+            }
+        )
+        self.assertEqual(tool_schema["function"]["parameters"]["type"], "object")
+
+        turn_ok = grade_bfcl_turn_calls(
+            [
+                {"name": "cd", "arguments": '{"folder": "document"}'},
+                {"name": "mv", "arguments": {"source": "a.pdf", "destination": "temp"}},
+            ],
+            ["cd(folder='document')", "mv('a.pdf', destination='temp')"],
+            {"cd": ["folder"], "mv": ["source", "destination"]},
+        )
+        self.assertTrue(turn_ok)
+
+        summary = summarize_general_results(
+            [{"suite": "ifeval", "score": 0.80}, {"suite": "gsm8k", "score": 0.84}],
+            baseline_summary={"overall_score": 0.825},
+        )
+        self.assertTrue(summary["step4_gate_passed"])
+
+        class _DummyWC:
+            @staticmethod
+            def Event(**kwargs):
+                return kwargs
+
+        samples = _synthetic_smoke_samples()
+        events, judged_ids = messages_to_wc_events(_DummyWC, samples[0][2], prompt_len=2)
+        self.assertGreaterEqual(len(events), 6)
+        self.assertGreaterEqual(len(judged_ids), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
