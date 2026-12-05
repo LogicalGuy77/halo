@@ -1,0 +1,396 @@
+import argparse
+import csv
+import json
+import os
+import statistics
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+import requests
+from tqdm import tqdm
+
+from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, TOOLS_SCHEMA, RepoSandbox, build_user_prompt
+from projects.vloc_defender.env.scoring import (
+    aggregate_scores,
+    filter_ground_truth,
+    harmonic_mean,
+    score_phase_a,
+    score_phase_b,
+)
+
+
+def _parse_json_list(raw: str) -> list[str]:
+    if not raw:
+        return []
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, list) else [str(parsed)]
+
+
+def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+class OpenAIVLLMClient:
+    def __init__(
+        self,
+        api_base: str,
+        model: str,
+        *,
+        api_key: str | None = None,
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+        frequency_penalty: float = 0.3,
+        seed: int | None = None,
+        timeout: int = 180,
+    ):
+        base = api_base.rstrip("/")
+        self.endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.frequency_penalty = frequency_penalty
+        self.seed = seed
+        self.timeout = timeout
+        self.headers = {"Content-Type": "application/json"}
+        if api_key:
+            self.headers["Authorization"] = f"Bearer {api_key}"
+
+    def generate(self, messages: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int]]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "tools": TOOLS_SCHEMA,
+            "tool_choice": "auto",
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "frequency_penalty": self.frequency_penalty,
+        }
+        if self.seed is not None:
+            payload["seed"] = self.seed
+
+        resp = requests.post(self.endpoint, headers=self.headers, json=payload, timeout=self.timeout)
+        resp.raise_for_status()
+        body = resp.json()
+        message = body["choices"][0]["message"]
+        usage = body.get("usage") or {}
+
+        assistant_content = message.get("content") or ""
+        reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+        raw_tool_calls = message.get("tool_calls") or []
+
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": assistant_content}
+        if raw_tool_calls:
+            assistant_msg["tool_calls"] = raw_tool_calls
+
+        parsed_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(raw_tool_calls):
+            fn = tc.get("function") or {}
+            parsed_calls.append(
+                {
+                    "id": tc.get("id") or f"call_{idx}",
+                    "name": fn.get("name", ""),
+                    "arguments": _parse_tool_arguments(fn.get("arguments", "{}")),
+                }
+            )
+
+        token_stats = {
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "reasoning_chars": len(reasoning),
+        }
+        return assistant_msg, parsed_calls, token_stats
+
+
+def run_episode(
+    client: OpenAIVLLMClient,
+    zip_path: Path,
+    cwe_descriptions: list[str],
+    *,
+    max_turns: int = 20,
+    max_terminal_calls: int = 15,
+    max_chars: int = 2000,
+    command_timeout: int = 10,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    user_prompt = build_user_prompt(cwe_descriptions)
+    conv: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    n_tool_calls = 0
+    n_terminal_calls = 0
+    submitted_files: list[str] = []
+    submitted_nothing = False
+    finished = False
+    consecutive_no_calls = 0
+    total_completion_tokens = 0
+    max_prompt_tokens = 0
+    total_reasoning_chars = 0
+    api_error: str | None = None
+
+    with RepoSandbox(zip_path, timeout=command_timeout, default_max_chars=max_chars) as sandbox:
+        for _ in range(max_turns):
+            if finished:
+                break
+            try:
+                assistant_msg, parsed_calls, stats = client.generate(conv)
+            except Exception as exc:
+                api_error = str(exc)
+                break
+
+            max_prompt_tokens = max(max_prompt_tokens, stats["prompt_tokens"])
+            total_completion_tokens += stats["completion_tokens"]
+            total_reasoning_chars += stats["reasoning_chars"]
+            conv.append(assistant_msg)
+
+            if not parsed_calls:
+                consecutive_no_calls += 1
+                if consecutive_no_calls >= 3:
+                    break
+                conv.append(
+                    {
+                        "role": "user",
+                        "content": "Please call one of: terminal, submit_vulnerable_files, or submit_no_vulnerability_found.",
+                    }
+                )
+                continue
+
+            consecutive_no_calls = 0
+            for tc in parsed_calls:
+                n_tool_calls += 1
+                fn_name = tc["name"]
+                fn_args = tc["arguments"]
+
+                if fn_name == "terminal":
+                    if n_terminal_calls >= max_terminal_calls:
+                        result = (
+                            f"ERROR: Terminal call budget exhausted ({max_terminal_calls}/{max_terminal_calls}). "
+                            "Please submit your answer now."
+                        )
+                    else:
+                        n_terminal_calls += 1
+                        cmd = str(fn_args.get("command", ""))
+                        req_chars = fn_args.get("max_chars", max_chars)
+                        result = sandbox.exec(cmd, max_chars=req_chars)
+                        remaining = max_terminal_calls - n_terminal_calls
+                        result = f"{result}\n[{remaining} tool-calls remaining]"
+                elif fn_name == "submit_vulnerable_files":
+                    ranked = fn_args.get("ranked_files", [])
+                    if isinstance(ranked, list):
+                        submitted_files = [str(item) for item in ranked]
+                    elif isinstance(ranked, str):
+                        submitted_files = [ranked]
+                    else:
+                        submitted_files = []
+                    submitted_nothing = False
+                    finished = True
+                    result = f"Submitted {len(submitted_files)} file(s)."
+                elif fn_name == "submit_no_vulnerability_found":
+                    submitted_files = []
+                    submitted_nothing = True
+                    finished = True
+                    result = "Recorded: no vulnerability found."
+                else:
+                    result = f"ERROR: Unknown tool '{fn_name}'."
+
+                conv.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": fn_name,
+                        "content": result,
+                    }
+                )
+                if finished:
+                    break
+
+    if not finished:
+        submitted_nothing = len(submitted_files) == 0
+
+    return {
+        "submitted_files": submitted_files,
+        "submitted_nothing": submitted_nothing,
+        "finished": finished,
+        "api_error": api_error,
+        "n_tool_calls": n_tool_calls,
+        "n_terminal_calls": n_terminal_calls,
+        "conversation_turns": len(conv),
+        "max_prompt_tokens": max_prompt_tokens,
+        "total_completion_tokens": total_completion_tokens,
+        "total_reasoning_chars": total_reasoning_chars,
+        "elapsed_s": round(time.perf_counter() - started, 3),
+        "trace": conv,
+    }
+
+
+def _quantile(values: list[int | float], q: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * q))))
+    return round(float(ordered[idx]), 2)
+
+
+def _evaluate_one(
+    row: dict[str, str],
+    phase: str,
+    zips_dir: Path,
+    output_dir: Path,
+    client: OpenAIVLLMClient,
+    *,
+    max_turns: int,
+    max_terminal_calls: int,
+    max_chars: int,
+    resume: bool,
+) -> dict[str, Any]:
+    alpha_id = row["alpha_id"]
+    result_path = output_dir / f"{alpha_id}_phase_{phase}.json"
+    trace_path = output_dir / f"{alpha_id}_phase_{phase}_trace.json"
+    if resume and result_path.exists():
+        return json.loads(result_path.read_text(encoding="utf-8"))
+
+    zip_name = "pre_push.zip" if phase == "a" else "post_push.zip"
+    zip_path = zips_dir / alpha_id / zip_name
+    cwe_descriptions = _parse_json_list(row.get("cwe_description", "[]"))
+    ground_truth = filter_ground_truth(_parse_json_list(row.get("ground_truth_files", "[]")))
+
+    episode = run_episode(
+        client,
+        zip_path,
+        cwe_descriptions,
+        max_turns=max_turns,
+        max_terminal_calls=max_terminal_calls,
+        max_chars=max_chars,
+    )
+    trace = episode.pop("trace")
+
+    if phase == "a":
+        scores = score_phase_a(episode["submitted_files"], ground_truth, episode["submitted_nothing"])
+    else:
+        scores = score_phase_b(episode["submitted_files"], episode["submitted_nothing"])
+
+    record = {
+        "alpha_id": alpha_id,
+        "repo_full_name": row.get("repo_full_name", ""),
+        "ecosystem": row.get("ecosystem", ""),
+        "phase": phase,
+        "ground_truth_files": ground_truth,
+        **episode,
+        **scores,
+    }
+    result_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    trace_path.write_text(json.dumps(trace, indent=2), encoding="utf-8")
+    return record
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--zips-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--api-base", type=str, default=os.environ.get("VLLM_SERVER_URL", "http://localhost:8000/v1"))
+    parser.add_argument("--model", type=str, required=True)
+    parser.add_argument("--api-key", type=str, default=os.environ.get("VLLM_API_KEY"))
+    parser.add_argument("--phases", choices=("a", "b", "ab"), default="ab")
+    parser.add_argument("--n-limit", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--temperature", type=float, default=0.3)
+    parser.add_argument("--frequency-penalty", type=float, default=0.3)
+    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--max-turns", type=int, default=20)
+    parser.add_argument("--max-terminal-calls", type=int, default=15)
+    parser.add_argument("--max-chars", type=int, default=2000)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    with open(args.manifest, encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    if args.n_limit > 0:
+        rows = rows[: args.n_limit]
+
+    client = OpenAIVLLMClient(
+        args.api_base,
+        args.model,
+        api_key=args.api_key,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        frequency_penalty=args.frequency_penalty,
+        seed=args.seed,
+    )
+
+    wall_start = time.perf_counter()
+    summary: dict[str, Any] = {
+        "model": args.model,
+        "seed": args.seed,
+        "n_tasks": len(rows),
+        "max_chars": args.max_chars,
+        "phases": {},
+    }
+
+    for phase in list(args.phases):
+        phase_records: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futures = [
+                pool.submit(
+                    _evaluate_one,
+                    row,
+                    phase,
+                    args.zips_dir,
+                    args.output_dir,
+                    client,
+                    max_turns=args.max_turns,
+                    max_terminal_calls=args.max_terminal_calls,
+                    max_chars=args.max_chars,
+                    resume=args.resume,
+                )
+                for row in rows
+            ]
+            for fut in tqdm(as_completed(futures), total=len(futures), desc=f"VLoc Phase {phase.upper()}"):
+                phase_records.append(fut.result())
+
+        agg = aggregate_scores(phase_records, phase)
+        prompt_toks = [r["max_prompt_tokens"] for r in phase_records]
+        comp_toks = [r["total_completion_tokens"] for r in phase_records]
+        term_calls = [r["n_terminal_calls"] for r in phase_records]
+        errors = sum(1 for r in phase_records if r.get("api_error"))
+        summary["phases"][phase] = {
+            **agg,
+            "api_errors": errors,
+            "mean_terminal_calls": round(statistics.mean(term_calls), 2) if term_calls else 0.0,
+            "prompt_tokens_p50": _quantile(prompt_toks, 0.50),
+            "prompt_tokens_p95": _quantile(prompt_toks, 0.95),
+            "prompt_tokens_max": max(prompt_toks) if prompt_toks else 0,
+            "completion_tokens_p50": _quantile(comp_toks, 0.50),
+            "completion_tokens_p95": _quantile(comp_toks, 0.95),
+        }
+
+    total_elapsed = round(time.perf_counter() - wall_start, 2)
+    total_episodes = len(rows) * len(args.phases)
+    summary["wall_time_s"] = total_elapsed
+    summary["episodes_per_min"] = round(total_episodes / (total_elapsed / 60.0), 2) if total_elapsed > 0 else 0.0
+    if "a" in summary["phases"] and "b" in summary["phases"]:
+        summary["f1_tnr_harmonic_mean"] = harmonic_mean(
+            summary["phases"]["a"]["mean_file_f1"],
+            summary["phases"]["b"]["true_negative_rate"],
+        )
+
+    agg_path = args.output_dir / "aggregate.json"
+    agg_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
