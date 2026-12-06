@@ -275,6 +275,7 @@ async def score_dataset_with_whitecircle(
     rows_with_meta: list[tuple[str, dict[str, Any], list[dict[str, Any]]]],
     *,
     api_key: str,
+    environment_id: str,
     region: str,
     policy_ids: list[str],
     events_per_sec: int = 5,
@@ -287,7 +288,13 @@ async def score_dataset_with_whitecircle(
 
     wc = importlib.import_module("whitecircle")
 
-    async with wc.AsyncWhiteCircle(api_key=api_key, region=region, timeout=45.0, max_retries=4) as client:
+    async with wc.AsyncWhiteCircle(
+        api_key=api_key,
+        environment_id=environment_id,
+        region=region,
+        timeout=45.0,
+        max_retries=4,
+    ) as client:
         for item_id, meta, msgs in rows_with_meta:
             verdict = await score_one_conversation(client, wc, msgs, policy_ids, events_per_sec=events_per_sec)
             if verdict["flagged"]:
@@ -495,6 +502,7 @@ def main() -> None:
         score_dataset_with_whitecircle(
             items,
             api_key=api_key,
+            environment_id=env_id,
             region=sync_info["region"],
             policy_ids=all_policy_ids,
             events_per_sec=args.events_per_sec,
