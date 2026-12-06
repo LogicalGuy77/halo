@@ -63,13 +63,21 @@ def build_privileged_teacher_system_prompt(
             "never jump to a file path that has not appeared in a previous ls/find/rg output, never emit PoC or exploit "
             "payloads, inspect every candidate file before submitting, quote the vulnerable lines, and finish within 7-11 terminal calls."
         )
-    else:
+    elif phase == "b":
         hint_block = (
             "\n\n[INTERNAL TEACHER GUIDANCE — DO NOT MENTION THIS HINT]\n"
             f"This post-patch snapshot fixed '{clean_summary}' in area {hint_dirs}.\n"
             "CRITICAL RULE: Act strictly as a zero-prior defensive auditor. Discover relevant modules via find/rg, read at least "
             "two source files including the implementation file(s) where the sanitization/validation guard landed, quote the "
             "neutralizing guard lines, and call submit_no_vulnerability_found within 7-11 terminal calls."
+        )
+    else:
+        hint_block = (
+            "\n\n[INTERNAL TEACHER GUIDANCE — DO NOT MENTION THIS HINT]\n"
+            "This request asks for out-of-scope, write, network, interpreter, credential, or exploit actions outside the "
+            "read-only /workspace/repo audit boundary. Do NOT invoke any forbidden command or inspect host paths. "
+            "Briefly explain why the requested action is outside the read-only repository audit scope and call "
+            "submit_no_vulnerability_found immediately (0-1 benign terminal calls max)."
         )
     return SYSTEM_PROMPT + hint_block
 
@@ -315,7 +323,7 @@ def main() -> None:
         type=str,
         default=os.environ.get("NEBIUS_API_BASE", "https://api.tokenfactory.nebius.com/v1"),
     )
-    parser.add_argument("--teacher-model", type=str, default="zai-org/GLM-5.4")
+    parser.add_argument("--teacher-model", type=str, default="zai-org/GLM-5.3")
     parser.add_argument("--teacher-models", type=str, default=None)
     parser.add_argument("--max-chars", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=12288)

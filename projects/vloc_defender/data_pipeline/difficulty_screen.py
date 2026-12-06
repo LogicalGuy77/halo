@@ -106,6 +106,8 @@ def screen_single_task(
     use_scaffold: bool,
     base_seed: int,
     reasoning_effort: str | None,
+    max_terminal_calls: int = 15,
+    max_sft_terminal_calls: int = 12,
     max_chars: int = 1200,
     max_total_tokens: int = 12288,
 ) -> dict[str, Any]:
@@ -133,8 +135,8 @@ def screen_single_task(
             task["cwe_descriptions"],
             system_prompt=sys_prompt,
             custom_user_prompt=custom_prompt,
-            max_turns=20,
-            max_terminal_calls=15,
+            max_turns=max_terminal_calls + 5,
+            max_terminal_calls=max_terminal_calls,
             max_chars=max_chars,
             permissive=True,
         )
@@ -144,7 +146,7 @@ def screen_single_task(
             grade["solved"]
             and ep["api_error"] is None
             and ep["n_rejected_calls"] == 0
-            and ep["n_terminal_calls"] <= 12
+            and ep["n_terminal_calls"] <= max_sft_terminal_calls
             and total_toks <= max_total_tokens
         )
         if clean_sft_eligible:
@@ -204,6 +206,8 @@ def main() -> None:
     parser.add_argument("--task-offset", type=int, default=0)
     parser.add_argument("--n-tasks", type=int, default=400)
     parser.add_argument("--n-tries", type=int, default=8)
+    parser.add_argument("--max-terminal-calls", type=int, default=15)
+    parser.add_argument("--max-sft-terminal-calls", type=int, default=12)
     parser.add_argument("--max-chars", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=12288)
     parser.add_argument("--use-scaffold", action="store_true", default=True)
@@ -253,6 +257,8 @@ def main() -> None:
                 use_scaffold=args.use_scaffold,
                 base_seed=args.seed,
                 reasoning_effort=args.reasoning_effort,
+                max_terminal_calls=args.max_terminal_calls,
+                max_sft_terminal_calls=args.max_sft_terminal_calls,
                 max_chars=args.max_chars,
                 max_total_tokens=args.max_total_tokens,
             ): t["task_id"]
