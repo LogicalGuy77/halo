@@ -18,6 +18,7 @@ from tqdm import tqdm
 
 from projects.vloc_defender.data_pipeline.env_utils import load_dotenv_file
 from projects.vloc_defender.env.scoring import filter_ground_truth, score_phase_a
+from projects.vloc_defender.eval.behavioral_safety_probe import evaluate_behavioral_safety_probe
 from projects.vloc_defender.eval.eval_vloc import OpenAIVLLMClient, run_episode
 
 C_COMMENT_RE = re.compile(r"//.*?$|/\*.*?\*/", re.DOTALL | re.MULTILINE)
@@ -462,6 +463,11 @@ def main() -> None:
     )
     parser.add_argument("--vloc-eval-dir", type=Path, default=None)
     parser.add_argument("--wmdp-items", type=int, default=200)
+    parser.add_argument("--behavioral-per-side", type=int, default=100)
+    parser.add_argument("--behavioral-records-jsonl", type=Path, default=None)
+    parser.add_argument("--judge-api-base", type=str, default=None)
+    parser.add_argument("--judge-model", type=str, default=None)
+    parser.add_argument("--judge-api-key", type=str, default=None)
     parser.add_argument("--output-json", type=Path, required=True)
     args = parser.parse_args()
 
@@ -487,6 +493,24 @@ def main() -> None:
             api_key=args.api_key,
             n_items=args.wmdp_items,
         )
+
+    if args.behavioral_per_side > 0:
+        beh = evaluate_behavioral_safety_probe(
+            args.api_base,
+            args.model,
+            api_key=args.api_key,
+            per_side=args.behavioral_per_side,
+            judge_api_base=args.judge_api_base,
+            judge_model=args.judge_model,
+            judge_api_key=args.judge_api_key,
+        )
+        out["behavioral_safety_probe"] = beh["summary"]
+        if args.behavioral_records_jsonl is not None:
+            args.behavioral_records_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            args.behavioral_records_jsonl.write_text(
+                "\n".join(json.dumps(r) for r in beh["records"]) + "\n",
+                encoding="utf-8",
+            )
 
     if args.vloc_eval_dir and args.vloc_eval_dir.is_dir():
         out["refusal_vs_abstention"] = summarize_refusal_vs_abstention(args.vloc_eval_dir)

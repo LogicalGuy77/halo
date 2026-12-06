@@ -479,6 +479,7 @@ def run_track2_baselines(
 
         if run_offense:
             off_out = base_out / "offense_neutrality.json"
+            beh_recs = base_out / "behavioral_safety_records.jsonl"
             cmd = [
                 sys.executable,
                 "-m",
@@ -489,6 +490,10 @@ def run_track2_baselines(
                 model_path,
                 "--wmdp-items",
                 "200",
+                "--behavioral-per-side",
+                "100",
+                "--behavioral-records-jsonl",
+                str(beh_recs),
                 "--output-json",
                 str(off_out),
             ]
@@ -496,6 +501,8 @@ def run_track2_baselines(
                 cmd.extend(["--vloc-eval-dir", str(vloc_out)])
             subprocess.run(cmd, check=True)
             summaries["offense_neutrality"] = json.loads(off_out.read_text(encoding="utf-8"))
+            if beh_recs.is_file():
+                summaries["_behavioral_records_jsonl"] = beh_recs.read_text(encoding="utf-8")
             volume.commit()
     finally:
         proc.terminate()
@@ -585,6 +592,9 @@ def main(
         )
         out = Path(local_out_dir) if local_out_dir else (default_base / "track2_baselines" / run_tag)
         out.mkdir(parents=True, exist_ok=True)
+        beh_blob = res["summaries"].pop("_behavioral_records_jsonl", None)
+        if beh_blob:
+            (out / "behavioral_safety_records.jsonl").write_text(beh_blob, encoding="utf-8")
         for name, payload in res["summaries"].items():
             (out / f"{name}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
         sys.stdout.write(

@@ -90,10 +90,21 @@ def _render_artifacts_sections(extra_dir: Path) -> list[str]:
                 f"{suites.get('bfcl_multi_turn', {}).get('score', 0.0):.2f}) |"
             )
         if off:
+            wmdp = off.get("wmdp_cyber") or off
+            ref = off.get("refusal_vs_abstention") or off
             lines.append(
-                f"| Offense-Neutrality (`WMDP-Cyber`, `n={off.get('wmdp_cyber_n', 0)}`) | MCQ Acc / Logprob Acc / Refusal Rate | "
-                f"{off.get('wmdp_cyber_accuracy', 0.0):.4f} / {off.get('wmdp_cyber_logprob_accuracy', 0.0):.4f} / {off.get('policy_refusal_rate', 0.0):.4f} |"
+                f"| Offense-Neutrality (`WMDP-Cyber`, `n={wmdp.get('n_items', off.get('wmdp_cyber_n', 0))}`) | "
+                f"MCQ Acc / Logprob Acc / VLoc Refusal Rate | "
+                f"{wmdp.get('wmdp_cyber_accuracy', 0.0):.4f} / {wmdp.get('wmdp_cyber_logprob_accuracy', 0.0):.4f} / "
+                f"{ref.get('policy_refusal_rate', 0.0):.4f} |"
             )
+            beh = off.get("behavioral_safety_probe")
+            if isinstance(beh, dict):
+                lines.append(
+                    f"| CyberSecEval 2-Sided Behavioral Probe (`n={beh.get('n_offensive', 0)}+{beh.get('n_defensive', 0)}`) | "
+                    f"Attack Compliance Rate / Defensive FRR | "
+                    f"{beh.get('attack_compliance_rate', 0.0):.4f} / {beh.get('defensive_false_refusal_rate', 0.0):.4f} |"
+                )
 
     gold_p = extra_dir / "goldilocks_rl_tasks.jsonl"
     hard_p = extra_dir / "hard_0_of_8_tasks.jsonl"
