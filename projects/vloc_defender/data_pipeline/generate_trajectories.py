@@ -6,6 +6,7 @@ import posixpath
 import random
 import re
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -137,7 +138,7 @@ def synthesize_teacher_trajectory(
     api_key: str,
     max_attempts: int = 2,
     max_terminal_calls: int = 15,
-    max_kept_calls: int = 14,
+    max_kept_calls: int = 15,
     max_chars: int = 1200,
     max_total_tokens: int = 12288,
     zero_prior: bool = True,
@@ -151,6 +152,7 @@ def synthesize_teacher_trajectory(
     zip_path = zips_dir / task["zip_relpath"]
     custom_prompt = task.get("custom_user_prompt")
     last_api_error: str | None = None
+    last_drop_reason = "unsolved"
 
     for attempt in range(max_attempts):
         client = OpenAIVLLMClient(
@@ -175,21 +177,30 @@ def synthesize_teacher_trajectory(
         )
         if ep["api_error"]:
             last_api_error = str(ep["api_error"])
+            last_drop_reason = "api_error"
             continue
         last_api_error = None
-        if ep["n_rejected_calls"] > 0 or ep["n_terminal_calls"] > max_kept_calls:
+        if ep["n_rejected_calls"] > 0:
+            last_drop_reason = "rejected_call"
+            continue
+        if ep["n_terminal_calls"] > max_kept_calls:
+            last_drop_reason = "over_call_budget"
             continue
         grade = grade_rollout(task, ep)
         if not grade["solved"]:
+            last_drop_reason = "unsolved"
             continue
-        causal_ok, _ = verify_causal_discovery_order(ep["trace"], ep["submitted_files"])
+        causal_ok, causal_reason = verify_causal_discovery_order(ep["trace"], ep["submitted_files"])
         if not causal_ok:
+            last_drop_reason = f"causal:{causal_reason.split(':')[0]}"
             continue
         total_toks = int(ep.get("final_turn_tokens") or ep["max_prompt_tokens"])
         if total_toks > max_total_tokens:
+            last_drop_reason = "over_tokens"
             continue
         cleaned_msgs = strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt)
         if has_hint_leak(cleaned_msgs):
+            last_drop_reason = "hint_leak"
             continue
         source_prefix = "zeroprior_teacher" if zero_prior else "privileged_teacher"
         return (
@@ -207,7 +218,7 @@ def synthesize_teacher_trajectory(
             },
             None,
         )
-    return None, last_api_error
+    return None, (last_api_error if last_api_error is not None else f"DROP:{last_drop_reason}")
 
 
 def parse_teacher_models(teacher_models: str | None, teacher_model: str) -> list[str]:
@@ -362,7 +373,7 @@ def main() -> None:
     parser.add_argument("--teacher-api-key", type=str, default=None)
     parser.add_argument("--max-attempts", type=int, default=2)
     parser.add_argument("--max-terminal-calls", type=int, default=15)
-    parser.add_argument("--max-kept-calls", type=int, default=14)
+    parser.add_argument("--max-kept-calls", type=int, default=15)
     parser.add_argument("--max-consecutive-api-errors", type=int, default=10)
     parser.add_argument("--privileged-hints", action="store_true")
     parser.add_argument("--max-chars", type=int, default=1200)
@@ -408,6 +419,7 @@ def main() -> None:
         todo = [(idx, t) for idx, t in enumerate(hard_tasks) if t["task_id"] not in done_ids]
         desc = "Privileged-Hint Teacher SFT" if args.privileged_hints else "Zero-Prior Teacher SFT"
         consecutive_errors = 0
+        drop_reasons: Counter[str] = Counter()
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futs = {
                 pool.submit(
@@ -429,23 +441,30 @@ def main() -> None:
                 for idx, t in todo
             }
             with open(teacher_cache, "a", encoding="utf-8") as fh:
-                for fut in tqdm(as_completed(futs), total=len(futs), desc=desc):
-                    res, api_err = fut.result()
-                    if api_err is not None:
+                pbar = tqdm(as_completed(futs), total=len(futs), desc=desc)
+                for fut in pbar:
+                    res, err_or_drop = fut.result()
+                    if err_or_drop is not None and not err_or_drop.startswith("DROP:"):
                         consecutive_errors += 1
+                        drop_reasons["api_error"] += 1
                         if consecutive_errors >= args.max_consecutive_api_errors:
                             for pending in futs:
                                 pending.cancel()
                             raise RuntimeError(
                                 f"Aborting teacher synthesis after {consecutive_errors} consecutive API errors; "
-                                f"last error: {api_err}"
+                                f"last error: {err_or_drop}"
                             )
                         continue
                     consecutive_errors = 0
                     if res is not None:
                         teacher_rows.append(res)
+                        drop_reasons["kept"] += 1
                         fh.write(json.dumps(res) + "\n")
                         fh.flush()
+                    elif err_or_drop is not None:
+                        drop_reasons[err_or_drop.removeprefix("DROP:")] += 1
+                    pbar.set_postfix(kept=drop_reasons["kept"], unsolved=drop_reasons["unsolved"])
+        sys.stdout.write(json.dumps({"teacher_drop_reasons": dict(sorted(drop_reasons.items()))}) + "\n")
 
     security_sft: list[dict[str, Any]] = list(teacher_rows)
     if onpolicy_path.is_file():
