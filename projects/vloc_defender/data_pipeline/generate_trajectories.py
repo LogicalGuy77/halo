@@ -13,7 +13,11 @@ from typing import Any
 from tqdm import tqdm
 
 from projects.vloc_defender.data_pipeline.curate_pool import default_scratch_dir
-from projects.vloc_defender.data_pipeline.difficulty_screen import grade_rollout, strip_scaffold_to_canonical
+from projects.vloc_defender.data_pipeline.difficulty_screen import (
+    SCAFFOLD_SUFFIX,
+    grade_rollout,
+    strip_scaffold_to_canonical,
+)
 from projects.vloc_defender.data_pipeline.env_utils import load_dotenv_file
 from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, TOOLS_SCHEMA
 from projects.vloc_defender.env.scoring import extract_inspected_repo_files, normalize_repo_path
@@ -131,13 +135,17 @@ def synthesize_teacher_trajectory(
     api_base: str,
     model: str,
     api_key: str,
-    max_attempts: int = 3,
+    max_attempts: int = 2,
     max_chars: int = 1200,
     max_total_tokens: int = 12288,
+    zero_prior: bool = True,
     seed: int = 100,
 ) -> dict[str, Any] | None:
     mrow = manifest_by_id.get(task["alpha_id"], {})
-    sys_prompt = build_privileged_teacher_system_prompt(mrow, task["phase"])
+    if zero_prior:
+        sys_prompt = (SYSTEM_PROMPT + SCAFFOLD_SUFFIX) if task["phase"] in ("a", "b") else SYSTEM_PROMPT
+    else:
+        sys_prompt = build_privileged_teacher_system_prompt(mrow, task["phase"])
     zip_path = zips_dir / task["zip_relpath"]
     custom_prompt = task.get("custom_user_prompt")
 
@@ -173,17 +181,21 @@ def synthesize_teacher_trajectory(
         total_toks = int(ep.get("final_turn_tokens") or ep["max_prompt_tokens"])
         if total_toks > max_total_tokens:
             continue
+        cleaned_msgs = strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt)
+        if has_hint_leak(cleaned_msgs):
+            continue
+        source_prefix = "zeroprior_teacher" if zero_prior else "privileged_teacher"
         return {
             "task_id": task["task_id"],
             "alpha_id": task["alpha_id"],
             "ecosystem": task["ecosystem"],
             "phase": task["phase"],
-            "source": f"privileged_teacher:{model}",
+            "source": f"{source_prefix}:{model}",
             "reward": grade["reward"],
             "n_terminal_calls": ep["n_terminal_calls"],
             "total_tokens": total_toks,
             "tools": VLOC_TOOLS_JSON,
-            "messages": strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt),
+            "messages": cleaned_msgs,
         }
     return None
 
@@ -216,6 +228,19 @@ LEAKED_HINT_MARKERS = (
     "This post-patch snapshot fixed",
     "SEC-ADVISORY",
 )
+SOFT_HINT_LEAK_RE = re.compile(
+    r"\b(?:internal\s+teacher|teacher\s+guidance|do\s+not\s+mention|hint\s+says|hint\s+mentions|hint\s+points|"
+    r"according\s+to\s+the\s+hint|the\s+hint|privileged\s+hint|post-patch\s+snapshot)\b",
+    re.IGNORECASE,
+)
+
+
+def has_hint_leak(messages: list[dict[str, Any]]) -> bool:
+    for msg in messages:
+        blob = f"{msg.get('content') or ''}\n{msg.get('reasoning_content') or ''}"
+        if any(marker in blob for marker in LEAKED_HINT_MARKERS) or SOFT_HINT_LEAK_RE.search(blob):
+            return True
+    return False
 
 
 def audit_sft_corpus(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -241,10 +266,9 @@ def audit_sft_corpus(rows: list[dict[str, Any]]) -> dict[str, Any]:
         elif tools is not None and not isinstance(tools, str):
             bad_tools += 1
 
+        if has_hint_leak(msgs):
+            leaked_hints += 1
         for msg in msgs:
-            blob = f"{msg.get('content') or ''}\n{msg.get('reasoning_content') or ''}"
-            if any(marker in blob for marker in LEAKED_HINT_MARKERS):
-                leaked_hints += 1
             for tc in msg.get("tool_calls") or []:
                 fn = tc.get("function") or {}
                 raw_args = fn.get("arguments")
@@ -325,6 +349,8 @@ def main() -> None:
     )
     parser.add_argument("--teacher-model", type=str, default="zai-org/GLM-5.3")
     parser.add_argument("--teacher-models", type=str, default=None)
+    parser.add_argument("--max-attempts", type=int, default=2)
+    parser.add_argument("--privileged-hints", action="store_true")
     parser.add_argument("--max-chars", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=12288)
     parser.add_argument("--replay-ratio", type=float, default=0.15)
@@ -370,8 +396,10 @@ def main() -> None:
                     api_base=args.teacher_api_base,
                     model=select_teacher_model(idx, models),
                     api_key=api_key,
+                    max_attempts=args.max_attempts,
                     max_chars=args.max_chars,
                     max_total_tokens=args.max_total_tokens,
+                    zero_prior=not args.privileged_hints,
                     seed=args.seed,
                 ): t["task_id"]
                 for idx, t in todo
