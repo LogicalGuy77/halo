@@ -98,13 +98,28 @@ def run_goldilocks_screen(
     task_offset: int = 0,
     n_tasks: int = 400,
     n_tries: int = 8,
+    max_terminal_calls: int = 15,
+    max_sft_terminal_calls: int = 12,
     max_chars: int = 1200,
     max_total_tokens: int = 12288,
     workers: int = 16,
     seed: int = 42,
+    task_ids: list[str] | None = None,
 ) -> dict:
     train_dir, manifest_sha = _ensure_split_dataset("phase2_train", dataset_repo)
-    shard_tag = f"{manifest_sha}_off{task_offset}_n{n_tasks}"
+    tasks_path = train_dir / "interleaved_tasks.jsonl"
+    if task_ids:
+        wanted = set(task_ids)
+        filtered = [
+            ln
+            for ln in tasks_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and json.loads(ln).get("task_id") in wanted
+        ]
+        tasks_path = train_dir / f"filtered_tasks_{len(filtered)}.jsonl"
+        tasks_path.write_text("\n".join(filtered) + ("\n" if filtered else ""), encoding="utf-8")
+        shard_tag = f"{manifest_sha}_sel{len(filtered)}_mtc{max_terminal_calls}"
+    else:
+        shard_tag = f"{manifest_sha}_off{task_offset}_n{n_tasks}"
     out_dir = Path(f"/mnt/halo/phase2_screen_{shard_tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -119,7 +134,7 @@ def run_goldilocks_screen(
                 "-m",
                 "projects.vloc_defender.data_pipeline.difficulty_screen",
                 "--tasks-jsonl",
-                str(train_dir / "interleaved_tasks.jsonl"),
+                str(tasks_path),
                 "--zips-dir",
                 str(train_dir / "zips"),
                 "--output-dir",
@@ -134,6 +149,10 @@ def run_goldilocks_screen(
                 str(n_tasks),
                 "--n-tries",
                 str(n_tries),
+                "--max-terminal-calls",
+                str(max_terminal_calls),
+                "--max-sft-terminal-calls",
+                str(max_sft_terminal_calls),
                 "--max-chars",
                 str(max_chars),
                 "--max-total-tokens",
@@ -360,6 +379,9 @@ def main(
     task_offset: int = 0,
     n_tasks: int = 400,
     n_tries: int = 8,
+    max_terminal_calls: int = 15,
+    max_sft_terminal_calls: int = 12,
+    task_ids_file: str = "",
     workers: int = 16,
     seed: int = 42,
     run_vloc_500: bool = True,
@@ -370,14 +392,18 @@ def main(
 ) -> None:
     default_base = Path(os.environ.get("VLOC_SCRATCH_DIR") or (Path.home() / ".cache" / "vloc_defender"))
     if action == "screen":
+        task_ids = json.loads(Path(task_ids_file).read_text(encoding="utf-8")) if task_ids_file else None
         res = run_goldilocks_screen.remote(
             model_path=model_path,
             dataset_repo=dataset_repo,
             task_offset=task_offset,
             n_tasks=n_tasks,
             n_tries=n_tries,
+            max_terminal_calls=max_terminal_calls,
+            max_sft_terminal_calls=max_sft_terminal_calls,
             workers=workers,
             seed=seed,
+            task_ids=task_ids,
         )
         out = Path(local_out_dir) if local_out_dir else (default_base / "phase2_screen")
         out.mkdir(parents=True, exist_ok=True)
