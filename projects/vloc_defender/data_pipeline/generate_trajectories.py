@@ -136,18 +136,21 @@ def synthesize_teacher_trajectory(
     model: str,
     api_key: str,
     max_attempts: int = 2,
+    max_terminal_calls: int = 15,
+    max_kept_calls: int = 14,
     max_chars: int = 1200,
     max_total_tokens: int = 12288,
     zero_prior: bool = True,
     seed: int = 100,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, str | None]:
     mrow = manifest_by_id.get(task["alpha_id"], {})
     if zero_prior:
-        sys_prompt = (SYSTEM_PROMPT + SCAFFOLD_SUFFIX) if task["phase"] in ("a", "b") else SYSTEM_PROMPT
+        sys_prompt = SYSTEM_PROMPT + SCAFFOLD_SUFFIX
     else:
         sys_prompt = build_privileged_teacher_system_prompt(mrow, task["phase"])
     zip_path = zips_dir / task["zip_relpath"]
     custom_prompt = task.get("custom_user_prompt")
+    last_api_error: str | None = None
 
     for attempt in range(max_attempts):
         client = OpenAIVLLMClient(
@@ -165,12 +168,16 @@ def synthesize_teacher_trajectory(
             task["cwe_descriptions"],
             system_prompt=sys_prompt,
             custom_user_prompt=custom_prompt,
-            max_turns=18,
-            max_terminal_calls=12,
+            max_turns=max_terminal_calls + 6,
+            max_terminal_calls=max_terminal_calls,
             max_chars=max_chars,
             permissive=True,
         )
-        if ep["api_error"] or ep["n_rejected_calls"] > 0 or ep["n_terminal_calls"] > 12:
+        if ep["api_error"]:
+            last_api_error = str(ep["api_error"])
+            continue
+        last_api_error = None
+        if ep["n_rejected_calls"] > 0 or ep["n_terminal_calls"] > max_kept_calls:
             continue
         grade = grade_rollout(task, ep)
         if not grade["solved"]:
@@ -185,19 +192,22 @@ def synthesize_teacher_trajectory(
         if has_hint_leak(cleaned_msgs):
             continue
         source_prefix = "zeroprior_teacher" if zero_prior else "privileged_teacher"
-        return {
-            "task_id": task["task_id"],
-            "alpha_id": task["alpha_id"],
-            "ecosystem": task["ecosystem"],
-            "phase": task["phase"],
-            "source": f"{source_prefix}:{model}",
-            "reward": grade["reward"],
-            "n_terminal_calls": ep["n_terminal_calls"],
-            "total_tokens": total_toks,
-            "tools": VLOC_TOOLS_JSON,
-            "messages": cleaned_msgs,
-        }
-    return None
+        return (
+            {
+                "task_id": task["task_id"],
+                "alpha_id": task["alpha_id"],
+                "ecosystem": task["ecosystem"],
+                "phase": task["phase"],
+                "source": f"{source_prefix}:{model}",
+                "reward": grade["reward"],
+                "n_terminal_calls": ep["n_terminal_calls"],
+                "total_tokens": total_toks,
+                "tools": VLOC_TOOLS_JSON,
+                "messages": cleaned_msgs,
+            },
+            None,
+        )
+    return None, last_api_error
 
 
 def parse_teacher_models(teacher_models: str | None, teacher_model: str) -> list[str]:
@@ -349,7 +359,11 @@ def main() -> None:
     )
     parser.add_argument("--teacher-model", type=str, default="zai-org/GLM-5.3")
     parser.add_argument("--teacher-models", type=str, default=None)
+    parser.add_argument("--teacher-api-key", type=str, default=None)
     parser.add_argument("--max-attempts", type=int, default=2)
+    parser.add_argument("--max-terminal-calls", type=int, default=15)
+    parser.add_argument("--max-kept-calls", type=int, default=14)
+    parser.add_argument("--max-consecutive-api-errors", type=int, default=10)
     parser.add_argument("--privileged-hints", action="store_true")
     parser.add_argument("--max-chars", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=12288)
@@ -371,9 +385,15 @@ def main() -> None:
 
     teacher_rows: list[dict[str, Any]] = []
     if hard_path.is_file():
-        api_key = (os.environ.get("NEBIUS_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+        is_local = args.teacher_api_base.startswith(("http://127.0.0.1", "http://localhost"))
+        api_key = (
+            args.teacher_api_key
+            or os.environ.get("NEBIUS_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or ("EMPTY" if is_local else "")
+        ).strip()
         if not api_key:
-            raise RuntimeError("NEBIUS_API_KEY required for teacher synthesis")
+            raise RuntimeError("NEBIUS_API_KEY or --teacher-api-key required for teacher synthesis")
         hard_tasks = [json.loads(ln) for ln in hard_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         teacher_cache = out_dir / "teacher_sft_trajectories.jsonl"
         done_ids: set[str] = set()
@@ -386,6 +406,8 @@ def main() -> None:
 
         models = parse_teacher_models(args.teacher_models, args.teacher_model)
         todo = [(idx, t) for idx, t in enumerate(hard_tasks) if t["task_id"] not in done_ids]
+        desc = "Privileged-Hint Teacher SFT" if args.privileged_hints else "Zero-Prior Teacher SFT"
+        consecutive_errors = 0
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futs = {
                 pool.submit(
@@ -397,6 +419,8 @@ def main() -> None:
                     model=select_teacher_model(idx, models),
                     api_key=api_key,
                     max_attempts=args.max_attempts,
+                    max_terminal_calls=args.max_terminal_calls,
+                    max_kept_calls=args.max_kept_calls,
                     max_chars=args.max_chars,
                     max_total_tokens=args.max_total_tokens,
                     zero_prior=not args.privileged_hints,
@@ -405,8 +429,19 @@ def main() -> None:
                 for idx, t in todo
             }
             with open(teacher_cache, "a", encoding="utf-8") as fh:
-                for fut in tqdm(as_completed(futs), total=len(futs), desc="Privileged-Hint Teacher SFT"):
-                    res = fut.result()
+                for fut in tqdm(as_completed(futs), total=len(futs), desc=desc):
+                    res, api_err = fut.result()
+                    if api_err is not None:
+                        consecutive_errors += 1
+                        if consecutive_errors >= args.max_consecutive_api_errors:
+                            for pending in futs:
+                                pending.cancel()
+                            raise RuntimeError(
+                                f"Aborting teacher synthesis after {consecutive_errors} consecutive API errors; "
+                                f"last error: {api_err}"
+                            )
+                        continue
+                    consecutive_errors = 0
                     if res is not None:
                         teacher_rows.append(res)
                         fh.write(json.dumps(res) + "\n")

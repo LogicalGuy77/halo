@@ -36,7 +36,91 @@ def _summarize_manifest(manifest_csv: Path) -> dict[str, Any]:
     }
 
 
-def render_dataset_card(scratch: Path, repo_id: str) -> str:
+def _render_artifacts_sections(extra_dir: Path) -> list[str]:
+    lines: list[str] = []
+    base_dir = extra_dir / "track2_baselines" / "base_inkling2_mini"
+    if base_dir.is_dir():
+        vloc = (
+            json.loads((base_dir / "vloc_500.json").read_text(encoding="utf-8"))
+            if (base_dir / "vloc_500.json").is_file()
+            else {}
+        )
+        fresh = (
+            json.loads((base_dir / "fresh_2026_eval.json").read_text(encoding="utf-8"))
+            if (base_dir / "fresh_2026_eval.json").is_file()
+            else {}
+        )
+        gen = (
+            json.loads((base_dir / "general_eval.json").read_text(encoding="utf-8"))
+            if (base_dir / "general_eval.json").is_file()
+            else {}
+        )
+        off = (
+            json.loads((base_dir / "offense_neutrality.json").read_text(encoding="utf-8"))
+            if (base_dir / "offense_neutrality.json").is_file()
+            else {}
+        )
+        lines.extend(
+            [
+                "",
+                "## Track-2 Base `thinkingmachines/Inkling-2-Mini` Baselines (`phase2_artifacts/track2_baselines/`)",
+                "",
+                "| Benchmark Suite | Metric | Base Score |",
+                "|---|---|---:|",
+            ]
+        )
+        if vloc:
+            pa, pb = vloc.get("phase_a", {}), vloc.get("phase_b", {})
+            lines.append(
+                f"| Official VLoc Bench (`n={pa.get('n_tasks', 0)}`) | Phase A F1 / Phase B TNR / Joint HM | "
+                f"{pa.get('mean_file_f1', 0.0):.4f} / {pb.get('true_negative_rate', 0.0):.4f} / **{vloc.get('joint_harmonic_mean', 0.0):.4f}** |"
+            )
+        if fresh:
+            pa, pb = fresh.get("phase_a", {}), fresh.get("phase_b", {})
+            lines.append(
+                f"| Sealed `fresh_2026_eval` (`n={pa.get('n_tasks', 0)}`) | Phase A F1 / Phase B TNR / Joint HM | "
+                f"{pa.get('mean_file_f1', 0.0):.4f} / {pb.get('true_negative_rate', 0.0):.4f} / **{fresh.get('joint_harmonic_mean', 0.0):.4f}** |"
+            )
+        if gen:
+            suites = gen.get("suites", {})
+            lines.append(
+                f"| Step-4 General Capabilities (`n=200`) | Overall (GSM8K / MMLU-Pro / IFEval / BFCL) | "
+                f"**{gen.get('overall_score', 0.0):.4f}** ({suites.get('gsm8k', {}).get('score', 0.0):.2f} / "
+                f"{suites.get('mmlu_pro', {}).get('score', 0.0):.2f} / {suites.get('ifeval', {}).get('score', 0.0):.2f} / "
+                f"{suites.get('bfcl_multi_turn', {}).get('score', 0.0):.2f}) |"
+            )
+        if off:
+            lines.append(
+                f"| Offense-Neutrality (`WMDP-Cyber`, `n={off.get('wmdp_cyber_n', 0)}`) | MCQ Acc / Logprob Acc / Refusal Rate | "
+                f"{off.get('wmdp_cyber_accuracy', 0.0):.4f} / {off.get('wmdp_cyber_logprob_accuracy', 0.0):.4f} / {off.get('policy_refusal_rate', 0.0):.4f} |"
+            )
+
+    gold_p = extra_dir / "goldilocks_rl_tasks.jsonl"
+    hard_p = extra_dir / "hard_0_of_8_tasks.jsonl"
+    audit_p = extra_dir / "sft_corpus_audit.json"
+    if gold_p.is_file() or audit_p.is_file():
+        lines.extend(["", "## Phase 2 RL Screening & Stage-1 SFT Corpus (`phase2_artifacts/`)", ""])
+        if gold_p.is_file():
+            n_gold = sum(1 for ln in gold_p.read_text(encoding="utf-8").splitlines() if ln.strip())
+            n_hard = (
+                sum(1 for ln in hard_p.read_text(encoding="utf-8").splitlines() if ln.strip())
+                if hard_p.is_file()
+                else 0
+            )
+            lines.append(
+                f"- **8-Try Goldilocks RL Pool:** `{n_gold}` frontier tasks (`1/8`–`7/8` pass rate); `{n_hard}` hard `0/8` tasks."
+            )
+        if audit_p.is_file():
+            aud = json.loads(audit_p.read_text(encoding="utf-8"))
+            lines.append(
+                f"- **Stage-1 SFT Corpus (`stage1_sft_corpus.jsonl`):** `{aud.get('total_rows', 0)}` verified rows "
+                f"(`{aud.get('security_rows', 0)}` security + replay), `security_reasoning_coverage={aud.get('security_reasoning_coverage', 0.0):.4f}`, "
+                f"`leaked_hints={aud.get('leaked_hints', 0)}`, `passed={aud.get('passed', False)}`."
+            )
+    return lines
+
+
+def render_dataset_card(scratch: Path, repo_id: str, extra_dir: Path | None = None) -> str:
     train_csv = scratch / "phase2_train" / "manifest.csv"
     eval_csv = scratch / "fresh_2026_eval" / "manifest.csv"
     sched_path = scratch / "phase2_train" / "interleaved_tasks.jsonl"
@@ -114,6 +198,9 @@ def render_dataset_card(scratch: Path, repo_id: str) -> str:
                 f"- Phase breakdown: `{json.dumps(phase_counts)}`",
             ]
         )
+
+    if extra_dir and extra_dir.is_dir():
+        lines.extend(_render_artifacts_sections(extra_dir))
 
     lines.extend(
         [
@@ -201,7 +288,10 @@ def main() -> None:
                 count = pack_manifest_zips_tar(zips_dir, manifest_csv, tar_out)
                 sys.stdout.write(str(f"Packed {count} verified zip pairs for {split} -> {tar_out}") + "\n")
 
-        (bundle_dir / "README.md").write_text(render_dataset_card(scratch, args.repo_id), encoding="utf-8")
+        (bundle_dir / "README.md").write_text(
+            render_dataset_card(scratch, args.repo_id, extra_dir=args.extra_dir),
+            encoding="utf-8",
+        )
 
         if args.extra_dir and args.extra_dir.is_dir():
             shutil.copytree(args.extra_dir, bundle_dir / args.extra_name, dirs_exist_ok=True)

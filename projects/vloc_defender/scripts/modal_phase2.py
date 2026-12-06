@@ -43,6 +43,145 @@ vllm_image = (
 )
 
 
+teacher_vllm_image = (
+    modal.Image.from_registry("vllm/vllm-openai:latest")
+    .entrypoint([])
+    .apt_install("bubblewrap", "ripgrep", "tree", "unzip")
+    .run_commands(
+        f"python3 -m pip install --no-cache-dir requests tqdm huggingface_hub 'modal=={modal.__version__}'",
+        "ln -sf $(which python3) /usr/local/bin/python",
+    )
+    .env(
+        {
+            "HF_HOME": "/mnt/halo/hf",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "FLASHINFER_WORKSPACE_BASE": "/mnt/halo/cache/flashinfer",
+            "TRITON_CACHE_DIR": "/mnt/halo/cache/triton",
+            "VLLM_CACHE_ROOT": "/mnt/halo/cache/vllm",
+            "PYTHONPATH": "/app",
+        }
+    )
+    .add_local_dir(str(VLOC_PKG), remote_path="/app/projects/vloc_defender")
+)
+
+
+def _teacher_vllm_cmd(model_path: str, tool_call_parser: str = "", reasoning_parser: str = "") -> list[str]:
+    lower = model_path.lower()
+    if not tool_call_parser:
+        tool_call_parser = "glm47" if "glm" in lower else "qwen3_coder"
+    if not reasoning_parser:
+        reasoning_parser = "glm45" if "glm" in lower else "qwen3"
+    cmd = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        model_path,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--max-model-len",
+        "32768",
+        "--gpu-memory-utilization",
+        "0.90",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        tool_call_parser,
+        "--reasoning-parser",
+        reasoning_parser,
+        "--trust-remote-code",
+    ]
+    if "qwen3.8" in lower or "qwen3.5" in lower:
+        cmd.append("--language-model-only")
+    return cmd
+
+
+@app.function(
+    image=teacher_vllm_image, gpu="B200", volumes={"/mnt/halo": volume}, secrets=[hf_secret], timeout=4 * 3600
+)
+def run_modal_teacher_sft(
+    model_path: str = "Qwen/Qwen3.8-27B-FP8",
+    dataset_repo: str = DATASET_REPO,
+    tasks_jsonl_text: str = "",
+    run_tag: str = "qwen38_zp",
+    tool_call_parser: str = "",
+    reasoning_parser: str = "",
+    max_attempts: int = 4,
+    max_terminal_calls: int = 15,
+    max_kept_calls: int = 14,
+    max_chars: int = 1200,
+    max_total_tokens: int = 12288,
+    workers: int = 24,
+    seed: int = 42,
+) -> dict:
+    train_dir, manifest_sha = _ensure_split_dataset("phase2_train", dataset_repo)
+    hard_path = Path(f"/tmp/hard_tasks_{run_tag}.jsonl")
+    hard_path.write_text(tasks_jsonl_text, encoding="utf-8")
+    out_dir = Path(f"/mnt/halo/modal_teacher_{manifest_sha}_{run_tag}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    modal_probe = importlib.import_module("projects.vloc_defender.scripts.modal_probe")
+    log_path = f"/tmp/vllm_teacher_{run_tag}.log"
+    cmd = _teacher_vllm_cmd(model_path, tool_call_parser=tool_call_parser, reasoning_parser=reasoning_parser)
+    with open(log_path, "w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+
+    try:
+        modal_probe._wait_for_vllm(proc, timeout_s=900, log_path=log_path)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "projects.vloc_defender.data_pipeline.generate_trajectories",
+                "--hard-tasks-jsonl",
+                str(hard_path),
+                "--manifest",
+                str(train_dir / "manifest.csv"),
+                "--zips-dir",
+                str(train_dir / "zips"),
+                "--output-dir",
+                str(out_dir),
+                "--teacher-api-base",
+                "http://127.0.0.1:8000/v1",
+                "--teacher-model",
+                model_path,
+                "--teacher-api-key",
+                "EMPTY",
+                "--max-attempts",
+                str(max_attempts),
+                "--max-terminal-calls",
+                str(max_terminal_calls),
+                "--max-kept-calls",
+                str(max_kept_calls),
+                "--max-chars",
+                str(max_chars),
+                "--max-total-tokens",
+                str(max_total_tokens),
+                "--workers",
+                str(workers),
+                "--seed",
+                str(seed),
+            ],
+            check=True,
+        )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        volume.commit()
+
+    volume.commit()
+    files_payload = {}
+    for fname in ("teacher_sft_trajectories.jsonl", "sft_corpus_audit.json"):
+        fp = out_dir / fname
+        if fp.is_file():
+            files_payload[fname] = fp.read_text(encoding="utf-8")
+    return {"remote_out_dir": str(out_dir), "manifest_sha": manifest_sha, "files": files_payload}
+
+
 def _ensure_split_dataset(split_name: str, dataset_repo: str = DATASET_REPO) -> tuple[Path, str]:
     hf_hub_download = importlib.import_module("huggingface_hub").hf_hub_download
 
@@ -381,7 +520,12 @@ def main(
     n_tries: int = 8,
     max_terminal_calls: int = 15,
     max_sft_terminal_calls: int = 12,
+    max_attempts: int = 4,
+    max_kept_calls: int = 14,
+    tool_call_parser: str = "",
+    reasoning_parser: str = "",
     task_ids_file: str = "",
+    hard_tasks_file: str = "",
     workers: int = 16,
     seed: int = 42,
     run_vloc_500: bool = True,
@@ -450,6 +594,45 @@ def main(
                         "remote_out_dir": res["remote_out_dir"],
                         "local_out_dir": str(out),
                         "summaries": res["summaries"],
+                    },
+                    indent=2,
+                )
+            )
+            + "\n"
+        )
+        return
+
+    if action == "teacher-sft":
+        if not hard_tasks_file:
+            raise SystemExit("--hard-tasks-file is required for action=teacher-sft")
+        tasks_text = Path(hard_tasks_file).read_text(encoding="utf-8")
+        res = run_modal_teacher_sft.remote(
+            model_path=model_path,
+            dataset_repo=dataset_repo,
+            tasks_jsonl_text=tasks_text,
+            run_tag=run_tag,
+            tool_call_parser=tool_call_parser,
+            reasoning_parser=reasoning_parser,
+            max_attempts=max_attempts,
+            max_terminal_calls=max_terminal_calls,
+            max_kept_calls=max_kept_calls,
+            workers=workers,
+            seed=seed,
+        )
+        out = Path(local_out_dir) if local_out_dir else (default_base / f"modal_teacher_{run_tag}")
+        out.mkdir(parents=True, exist_ok=True)
+        counts = {}
+        for fname, content in res["files"].items():
+            (out / fname).write_text(content, encoding="utf-8")
+            counts[fname] = sum(1 for ln in content.splitlines() if ln.strip())
+        sys.stdout.write(
+            str(
+                json.dumps(
+                    {
+                        "remote_out_dir": res["remote_out_dir"],
+                        "manifest_sha": res.get("manifest_sha"),
+                        "local_out_dir": str(out),
+                        "line_counts": counts,
                     },
                     indent=2,
                 )

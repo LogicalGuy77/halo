@@ -550,6 +550,52 @@ class TestPhase2Pipeline(unittest.TestCase):
             self.assertIn("src/check.c", pmap)
             self.assertGreaterEqual(fstats["binary_disasm_files"] + fstats["source_obfuscation_proxy_files"], 1)
 
+    def test_dataset_card_and_whitecircle_event_conversion(self) -> None:
+        class _FakeEvent:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+        class _FakeWC:
+            Event = _FakeEvent
+
+        smoke = _synthetic_smoke_samples()
+        self.assertEqual(len(smoke), 2)
+        events, judged_ids = messages_to_wc_events(_FakeWC(), smoke[0][2], prompt_len=2)
+        self.assertGreaterEqual(len(events), 6)
+        self.assertGreaterEqual(len(judged_ids), 3)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            extra = root / "extra"
+            bdir = extra / "track2_baselines" / "base_inkling2_mini"
+            bdir.mkdir(parents=True)
+            (bdir / "vloc_500.json").write_text(
+                json.dumps(
+                    {
+                        "phase_a": {"n_tasks": 499, "mean_file_f1": 0.1563},
+                        "phase_b": {"true_negative_rate": 0.3908},
+                        "joint_harmonic_mean": 0.2233,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (extra / "sft_corpus_audit.json").write_text(
+                json.dumps(
+                    {
+                        "total_rows": 600,
+                        "security_rows": 510,
+                        "security_reasoning_coverage": 1.0,
+                        "leaked_hints": 0,
+                        "passed": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            card = render_dataset_card(root, "WhiteCircleHalo/vloc-defender-phase2", extra_dir=extra)
+            self.assertIn("White Circle Halo Competition", card)
+            self.assertIn("0.2233", card)
+            self.assertIn("`600` verified rows", card)
+
 
 if __name__ == "__main__":
     unittest.main()
