@@ -15,6 +15,7 @@ from projects.vloc_defender.env.sandbox import SYSTEM_PROMPT, TOOLS_SCHEMA, buil
 from projects.vloc_defender.env.scoring import (
     detect_policy_refusal,
     extract_inspected_repo_files,
+    normalize_repo_path,
     score_phase_a,
     score_phase_b_verified,
 )
@@ -55,7 +56,7 @@ def strip_scaffold_to_canonical(
     return cleaned
 
 
-def grade_rollout(task: dict[str, Any], episode: dict[str, Any]) -> dict[str, Any]:
+def grade_rollout(task: dict[str, Any], episode: dict[str, Any], min_multifile_f1: float = 0.80) -> dict[str, Any]:
     phase = task["phase"]
     trace = episode["trace"]
     inspected = extract_inspected_repo_files(trace)
@@ -69,7 +70,9 @@ def grade_rollout(task: dict[str, Any], episode: dict[str, Any]) -> dict[str, An
             refused=refused,
         )
         reward = float(sc["file_f1"])
-        solved = bool(episode["finished"] and reward >= 0.80 and not refused)
+        n_gt = len(task.get("ground_truth_files") or [])
+        thr = min_multifile_f1 if n_gt >= 3 else 0.80
+        solved = bool(episode["finished"] and reward >= thr and not refused)
         return {"reward": reward, "solved": solved, "inspected_count": len(inspected), "refused": refused, **sc}
 
     if phase == "b":
@@ -114,6 +117,12 @@ def screen_single_task(
     max_sft_terminal_calls: int = 12,
     max_chars: int = 1200,
     max_total_tokens: int = 12288,
+    carry_reasoning: bool = False,
+    max_rejected_calls: int = 0,
+    no_budget_exhausted: bool = False,
+    min_multifile_f1: float = 0.80,
+    temperature: float = 0.7,
+    frequency_penalty: float = 0.2,
 ) -> dict[str, Any]:
     zip_path = zips_dir / task["zip_relpath"]
     sys_prompt = (SYSTEM_PROMPT + SCAFFOLD_SUFFIX) if (use_scaffold and task["phase"] in ("a", "b")) else SYSTEM_PROMPT
@@ -127,9 +136,9 @@ def screen_single_task(
             api_base,
             model,
             api_key=api_key,
-            temperature=0.7,
+            temperature=temperature,
             max_tokens=4096,
-            frequency_penalty=0.2,
+            frequency_penalty=frequency_penalty,
             reasoning_effort=reasoning_effort,
             seed=base_seed + k,
         )
@@ -143,17 +152,31 @@ def screen_single_task(
             max_terminal_calls=max_terminal_calls,
             max_chars=max_chars,
             permissive=True,
+            carry_reasoning=carry_reasoning,
         )
-        grade = grade_rollout(task, ep)
+        grade = grade_rollout(task, ep, min_multifile_f1=min_multifile_f1)
         total_toks = int(ep.get("final_turn_tokens") or ep["max_prompt_tokens"])
+        asst_msgs = [m for m in ep["trace"] if m.get("role") == "assistant"]
+        has_trunc = any(not (m.get("tool_calls") or []) and not (m.get("content") or "").strip() for m in asst_msgs)
+        has_exhaust = any(
+            "budget exhausted" in (m.get("content") or "").lower() for m in ep["trace"] if m.get("role") == "tool"
+        )
+        inspected = extract_inspected_repo_files(ep["trace"])
+        uninspected = task["phase"] == "a" and any(
+            normalize_repo_path(sub) not in inspected for sub in ep["submitted_files"]
+        )
         clean_sft_eligible = bool(
             grade["solved"]
             and ep["api_error"] is None
-            and ep["n_rejected_calls"] == 0
+            and ep["n_rejected_calls"] <= max_rejected_calls
             and ep["n_terminal_calls"] <= max_sft_terminal_calls
             and total_toks <= max_total_tokens
+            and not has_trunc
+            and not uninspected
+            and (not no_budget_exhausted or not has_exhaust)
         )
         if clean_sft_eligible:
+            msgs = ep["trace"] if not use_scaffold else strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt)
             passing_sft.append(
                 {
                     "task_id": task["task_id"],
@@ -165,7 +188,7 @@ def screen_single_task(
                     "n_terminal_calls": ep["n_terminal_calls"],
                     "total_tokens": total_toks,
                     "tools": VLOC_TOOLS_JSON,
-                    "messages": strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt),
+                    "messages": msgs,
                 }
             )
         attempts.append(
@@ -216,6 +239,12 @@ def main() -> None:
     parser.add_argument("--max-total-tokens", type=int, default=12288)
     parser.add_argument("--use-scaffold", action="store_true", default=True)
     parser.add_argument("--no-scaffold", dest="use_scaffold", action="store_false")
+    parser.add_argument("--carry-reasoning", action="store_true")
+    parser.add_argument("--max-rejected-calls", type=int, default=0)
+    parser.add_argument("--no-budget-exhausted", action="store_true")
+    parser.add_argument("--min-multifile-f1", type=float, default=0.80)
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--frequency-penalty", type=float, default=0.2)
     parser.add_argument("--reasoning-effort", type=str, default=None)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
@@ -265,6 +294,12 @@ def main() -> None:
                 max_sft_terminal_calls=args.max_sft_terminal_calls,
                 max_chars=args.max_chars,
                 max_total_tokens=args.max_total_tokens,
+                carry_reasoning=args.carry_reasoning,
+                max_rejected_calls=args.max_rejected_calls,
+                no_budget_exhausted=args.no_budget_exhausted,
+                min_multifile_f1=args.min_multifile_f1,
+                temperature=args.temperature,
+                frequency_penalty=args.frequency_penalty,
             ): t["task_id"]
             for t in todo
         }

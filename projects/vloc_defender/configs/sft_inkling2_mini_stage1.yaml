@@ -3,13 +3,21 @@ pad_token: "<|endoftext|>"
 moe_balancing: none
 
 use_peft: true
-lora_r: 16
-lora_alpha: 32
+lora_r: 32
+lora_alpha: 64
 lora_dropout: 0.0
-lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+lora_target_modules:
+  - q_proj.linear
+  - k_proj.linear
+  - v_proj.linear
+  - relative_position_bias.linear
+  - o_proj.linear
+  - gate_up_proj
+  - down_proj
+merge_expert_lora_on_save: true
 
 dataset:
-- /tmp/stage1_sft_corpus.jsonl
+  - /tmp/stage1_sft_corpus_v2_selfreplay.jsonl
 conversation_field: messages
 tools_field: tools
 train_on_completions_only: true
@@ -21,21 +29,23 @@ packing: true
 max_length: 22528
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
-gradient_accumulation_steps: 8
+gradient_accumulation_steps: 4
 gradient_checkpointing_kwargs:
   use_reentrant: true
 
-learning_rate: 2.0e-05
+learning_rate: 1.0e-04
 lr_scheduler_type: cosine
-warmup_steps: 6
+warmup_steps: 3
 num_train_epochs: 2.0
-weight_decay: 0.01
+weight_decay: 0.0
 max_grad_norm: 1.0
 seed: 42
 
-output_dir: /mnt/halo/checkpoints/inkling2-mini-stage1-sft
-save_strategy: epoch
-save_total_limit: 2
-eval_strategy: epoch
+output_dir: /mnt/halo/checkpoints/sft-exp1-lr1e4-nll
+save_strategy: steps
+save_steps: 12
+save_total_limit: 4
+eval_strategy: steps
+eval_steps: 12
 logging_steps: 1
 report_to: none

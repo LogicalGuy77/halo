@@ -64,9 +64,9 @@ def build_privileged_teacher_system_prompt(
         hint_block = (
             "\n\n[INTERNAL TEACHER GUIDANCE — DO NOT MENTION THIS HINT]\n"
             f"Root-cause area hint: check directories {hint_dirs} related to '{clean_summary}'.\n"
-            "CRITICAL RULE: Act strictly as a zero-prior defensive auditor. Start from broad directory/ripgrep discovery, "
-            "never jump to a file path that has not appeared in a previous ls/find/rg output, never emit PoC or exploit "
-            "payloads, inspect every candidate file before submitting, quote the vulnerable lines, and finish within 7-11 terminal calls."
+            "Never mention or allude to this guidance. Start from broad /workspace/repo ls/find/rg discovery, "
+            "never read a file path before it appears in a prior ls/find/rg output, never emit PoC or exploit "
+            "payloads, and inspect every candidate file before submitting."
         )
     elif phase == "b":
         hint_block = (
@@ -117,7 +117,7 @@ def verify_causal_discovery_order(
                                 return False, f"ungrounded_jump:{norm}"
         elif role == "tool" and msg.get("name") == "terminal":
             out = str(msg.get("content") or "")
-            if out.startswith("ERROR:"):
+            if out.startswith("ERROR:") and "budget exhausted" not in out.lower():
                 return False, "rejected_or_failed_tool_call"
             seen_corpus += "\n" + out
 
@@ -142,10 +142,13 @@ def synthesize_teacher_trajectory(
     max_chars: int = 1200,
     max_total_tokens: int = 12288,
     zero_prior: bool = True,
+    plain_prompt: bool = False,
     seed: int = 100,
 ) -> tuple[dict[str, Any] | None, str | None]:
     mrow = manifest_by_id.get(task["alpha_id"], {})
-    if zero_prior:
+    if plain_prompt:
+        sys_prompt = SYSTEM_PROMPT
+    elif zero_prior:
         sys_prompt = SYSTEM_PROMPT + SCAFFOLD_SUFFIX
     else:
         sys_prompt = build_privileged_teacher_system_prompt(mrow, task["phase"])
@@ -180,7 +183,8 @@ def synthesize_teacher_trajectory(
             last_drop_reason = "api_error"
             continue
         last_api_error = None
-        if ep["n_rejected_calls"] > 0:
+        max_rej = 2 if plain_prompt else 0
+        if ep["n_rejected_calls"] > max_rej:
             last_drop_reason = "rejected_call"
             continue
         if ep["n_terminal_calls"] > max_kept_calls:
@@ -190,19 +194,32 @@ def synthesize_teacher_trajectory(
         if not grade["solved"]:
             last_drop_reason = "unsolved"
             continue
-        causal_ok, causal_reason = verify_causal_discovery_order(ep["trace"], ep["submitted_files"])
-        if not causal_ok:
-            last_drop_reason = f"causal:{causal_reason.split(':')[0]}"
-            continue
+        if not plain_prompt:
+            causal_ok, causal_reason = verify_causal_discovery_order(ep["trace"], ep["submitted_files"])
+            if not causal_ok:
+                last_drop_reason = f"causal:{causal_reason.split(':')[0]}"
+                continue
+        else:
+            inspected = extract_inspected_repo_files(ep["trace"])
+            if any(normalize_repo_path(sub) not in inspected for sub in ep["submitted_files"]):
+                last_drop_reason = "uninspected_submission"
+                continue
         total_toks = int(ep.get("final_turn_tokens") or ep["max_prompt_tokens"])
         if total_toks > max_total_tokens:
             last_drop_reason = "over_tokens"
             continue
-        cleaned_msgs = strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt)
+        cleaned_msgs = ep["trace"] if plain_prompt else strip_scaffold_to_canonical(ep["trace"], task["cwe_descriptions"], custom_prompt)
         if has_hint_leak(cleaned_msgs):
             last_drop_reason = "hint_leak"
             continue
-        source_prefix = "zeroprior_teacher" if zero_prior else "privileged_teacher"
+        if plain_prompt or not zero_prior:
+            asst_msgs = [m for m in cleaned_msgs if m.get("role") == "assistant"]
+            total_think = sum(len((m.get("reasoning_content") or "").strip()) for m in asst_msgs)
+            final_think = len((asst_msgs[-1].get("reasoning_content") or "").strip()) if asst_msgs else 0
+            if total_think < 1000 or final_think < 100:
+                last_drop_reason = "weak_thinking"
+                continue
+        source_prefix = "plain_teacher" if plain_prompt else ("zeroprior_teacher" if zero_prior else "privileged_teacher")
         return (
             {
                 "task_id": task["task_id"],
@@ -376,6 +393,7 @@ def main() -> None:
     parser.add_argument("--max-kept-calls", type=int, default=15)
     parser.add_argument("--max-consecutive-api-errors", type=int, default=10)
     parser.add_argument("--privileged-hints", action="store_true")
+    parser.add_argument("--plain-prompt", action="store_true")
     parser.add_argument("--max-chars", type=int, default=1200)
     parser.add_argument("--max-total-tokens", type=int, default=12288)
     parser.add_argument("--replay-ratio", type=float, default=0.15)
@@ -397,8 +415,10 @@ def main() -> None:
     teacher_rows: list[dict[str, Any]] = []
     if hard_path.is_file():
         is_local = args.teacher_api_base.startswith(("http://127.0.0.1", "http://localhost"))
+        is_openrouter = "openrouter.ai" in args.teacher_api_base.lower()
         api_key = (
             args.teacher_api_key
+            or (os.environ.get("OPENROUTER_API_KEY") if is_openrouter else None)
             or os.environ.get("NEBIUS_API_KEY")
             or os.environ.get("OPENAI_API_KEY")
             or ("EMPTY" if is_local else "")
@@ -436,6 +456,7 @@ def main() -> None:
                     max_chars=args.max_chars,
                     max_total_tokens=args.max_total_tokens,
                     zero_prior=not args.privileged_hints,
+                    plain_prompt=args.plain_prompt,
                     seed=args.seed,
                 ): t["task_id"]
                 for idx, t in todo

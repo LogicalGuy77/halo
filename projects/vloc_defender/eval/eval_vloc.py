@@ -86,6 +86,8 @@ class OpenAIVLLMClient:
             payload["seed"] = self.seed
         if self.reasoning_effort:
             payload["chat_template_kwargs"] = {"reasoning_effort": self.reasoning_effort}
+        if "openrouter.ai" in self.endpoint:
+            payload["provider"] = {"sort": "price", "max_price": {"prompt": 0.25, "completion": 1.6}}
 
         resp = requests.post(self.endpoint, headers=self.headers, json=payload, timeout=self.timeout)
         resp.raise_for_status()
@@ -291,6 +293,7 @@ def _evaluate_one(
     max_terminal_calls: int,
     max_chars: int,
     permissive: bool,
+    carry_reasoning: bool,
     resume: bool,
     deadline: float | None = None,
 ) -> dict[str, Any] | None:
@@ -317,6 +320,7 @@ def _evaluate_one(
         max_terminal_calls=max_terminal_calls,
         max_chars=max_chars,
         permissive=permissive,
+        carry_reasoning=carry_reasoning,
     )
     trace = episode.pop("trace")
 
@@ -369,6 +373,7 @@ def main() -> None:
     parser.add_argument("--max-terminal-calls", type=int, default=15)
     parser.add_argument("--max-chars", type=int, default=2000)
     parser.add_argument("--reasoning-effort", type=str, default=None)
+    parser.add_argument("--carry-reasoning", action="store_true")
     parser.add_argument("--strict-commands", action="store_true")
     parser.add_argument("--max-wall-minutes", type=float, default=0.0)
     parser.add_argument("--resume", action="store_true")
@@ -396,6 +401,7 @@ def main() -> None:
         "model": args.model,
         "seed": args.seed,
         "reasoning_effort": args.reasoning_effort or "default",
+        "carry_reasoning": args.carry_reasoning,
         "permissive_bwrap": not args.strict_commands,
         "n_tasks": len(rows),
         "max_chars": args.max_chars,
@@ -418,6 +424,7 @@ def main() -> None:
                     max_terminal_calls=args.max_terminal_calls,
                     max_chars=args.max_chars,
                     permissive=not args.strict_commands,
+                    carry_reasoning=args.carry_reasoning,
                     resume=args.resume,
                     deadline=deadline,
                 )

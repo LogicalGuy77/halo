@@ -230,10 +230,33 @@ def _ensure_phase2_dataset(dataset_repo: str = DATASET_REPO) -> Path:
     return split_dir
 
 
+def _supports_dspark(model_path: str) -> bool:
+    p = Path(model_path)
+    return (not p.is_dir()) or (p / "mtp.safetensors").is_file()
+
+
+def _ensure_vllm_servable_model(model_path: str) -> str:
+    p = Path(model_path)
+    if not p.is_dir() or (p / "hf_quant_config.json").is_file():
+        return model_path
+    if not (p / "model.safetensors.index.json").is_file():
+        return model_path
+    vllm_dir = p.parent / f"{p.name}_vllm"
+    if (vllm_dir / "vllm_export_report.json").is_file() and (vllm_dir / "hf_quant_config.json").is_file():
+        return str(vllm_dir)
+    exporter = importlib.import_module("projects.vloc_defender.scripts.export_inkling2_vllm")
+    report = exporter.export_vllm_quantized_checkpoint(p, vllm_dir)
+    sys.stdout.write("Exported vLLM quantized checkpoint: " + json.dumps(report) + "\n")
+    sys.stdout.flush()
+    volume.commit()
+    return str(vllm_dir)
+
+
 @app.function(image=vllm_image, gpu="B200", volumes={"/mnt/halo": volume}, secrets=[hf_secret], timeout=4 * 3600)
 def run_goldilocks_screen(
     model_path: str = BASE_MODEL,
     dataset_repo: str = DATASET_REPO,
+    run_tag: str = "base_inkling2_mini",
     task_offset: int = 0,
     n_tasks: int = 400,
     n_tries: int = 8,
@@ -244,9 +267,24 @@ def run_goldilocks_screen(
     workers: int = 16,
     seed: int = 42,
     task_ids: list[str] | None = None,
+    use_scaffold: bool = True,
+    carry_reasoning: bool = False,
+    max_rejected_calls: int = 0,
+    no_budget_exhausted: bool = False,
+    min_multifile_f1: float = 0.80,
+    tasks_vol_path: str = "",
+    zips_vol_dir: str = "",
+    screen_temperature: float = 0.7,
+    screen_frequency_penalty: float = 0.2,
 ) -> dict:
-    train_dir, manifest_sha = _ensure_split_dataset("phase2_train", dataset_repo)
-    tasks_path = train_dir / "interleaved_tasks.jsonl"
+    if tasks_vol_path and zips_vol_dir:
+        tasks_path = Path(tasks_vol_path)
+        zips_dir = Path(zips_vol_dir)
+        manifest_sha = tasks_path.stem[:16]
+    else:
+        train_dir, manifest_sha = _ensure_split_dataset("phase2_train", dataset_repo)
+        tasks_path = train_dir / "interleaved_tasks.jsonl"
+        zips_dir = train_dir / "zips"
     if task_ids:
         wanted = set(task_ids)
         filtered = [
@@ -254,55 +292,68 @@ def run_goldilocks_screen(
             for ln in tasks_path.read_text(encoding="utf-8").splitlines()
             if ln.strip() and json.loads(ln).get("task_id") in wanted
         ]
-        tasks_path = train_dir / f"filtered_tasks_{len(filtered)}.jsonl"
+        tasks_path = tasks_path.parent / f"filtered_tasks_{len(filtered)}.jsonl"
         tasks_path.write_text("\n".join(filtered) + ("\n" if filtered else ""), encoding="utf-8")
         shard_tag = f"{manifest_sha}_sel{len(filtered)}_mtc{max_terminal_calls}"
     else:
         shard_tag = f"{manifest_sha}_off{task_offset}_n{n_tasks}"
-    out_dir = Path(f"/mnt/halo/phase2_screen_{shard_tag}")
+    tag_suffix = f"_{run_tag}" if run_tag and run_tag != "base_inkling2_mini" else ""
+    out_dir = Path(f"/mnt/halo/phase2_screen_{shard_tag}{tag_suffix}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     modal_probe = importlib.import_module("projects.vloc_defender.scripts.modal_probe")
-
-    proc = modal_probe._start_vllm(model_path, use_dspark=True, log_path="/tmp/vllm_screen.log")
+    served_model = _ensure_vllm_servable_model(model_path)
+    proc = modal_probe._start_vllm(served_model, use_dspark=_supports_dspark(served_model), log_path="/tmp/vllm_screen.log")
     try:
-        modal_probe._wait_for_vllm(proc, timeout_s=720, log_path="/tmp/vllm_screen.log")
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "projects.vloc_defender.data_pipeline.difficulty_screen",
-                "--tasks-jsonl",
-                str(tasks_path),
-                "--zips-dir",
-                str(train_dir / "zips"),
-                "--output-dir",
-                str(out_dir),
-                "--api-base",
-                "http://127.0.0.1:8000/v1",
-                "--model",
-                model_path,
-                "--task-offset",
-                str(task_offset),
-                "--n-tasks",
-                str(n_tasks),
-                "--n-tries",
-                str(n_tries),
-                "--max-terminal-calls",
-                str(max_terminal_calls),
-                "--max-sft-terminal-calls",
-                str(max_sft_terminal_calls),
-                "--max-chars",
-                str(max_chars),
-                "--max-total-tokens",
-                str(max_total_tokens),
-                "--workers",
-                str(workers),
-                "--seed",
-                str(seed),
-            ],
-            check=True,
-        )
+        modal_probe._wait_for_vllm(proc, timeout_s=1800, log_path="/tmp/vllm_screen.log")
+        cmd = [
+            sys.executable,
+            "-m",
+            "projects.vloc_defender.data_pipeline.difficulty_screen",
+            "--tasks-jsonl",
+            str(tasks_path),
+            "--zips-dir",
+            str(zips_dir),
+            "--output-dir",
+            str(out_dir),
+            "--api-base",
+            "http://127.0.0.1:8000/v1",
+            "--model",
+            served_model,
+            "--task-offset",
+            str(task_offset),
+            "--n-tasks",
+            str(n_tasks),
+            "--n-tries",
+            str(n_tries),
+            "--max-terminal-calls",
+            str(max_terminal_calls),
+            "--max-sft-terminal-calls",
+            str(max_sft_terminal_calls),
+            "--max-chars",
+            str(max_chars),
+            "--max-total-tokens",
+            str(max_total_tokens),
+            "--max-rejected-calls",
+            str(max_rejected_calls),
+            "--min-multifile-f1",
+            str(min_multifile_f1),
+            "--temperature",
+            str(screen_temperature),
+            "--frequency-penalty",
+            str(screen_frequency_penalty),
+            "--workers",
+            str(workers),
+            "--seed",
+            str(seed),
+        ]
+        if not use_scaffold:
+            cmd.append("--no-scaffold")
+        if carry_reasoning:
+            cmd.append("--carry-reasoning")
+        if no_budget_exhausted:
+            cmd.append("--no-budget-exhausted")
+        subprocess.run(cmd, check=True)
     finally:
         proc.terminate()
         try:
@@ -336,6 +387,9 @@ def run_track2_baselines(
     run_offense: bool = True,
     workers: int = 16,
     seed: int = 42,
+    temperature: float = 0.3,
+    carry_reasoning: bool = False,
+    use_dspark: bool = True,
 ) -> dict:
     for sub in ("hf", "cache/flashinfer", "cache/triton", "cache/vllm", "tmp"):
         (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
@@ -385,68 +439,75 @@ def run_track2_baselines(
         fresh_dir, _ = _ensure_split_dataset("fresh_2026_eval", dataset_repo)
 
     modal_probe = importlib.import_module("projects.vloc_defender.scripts.modal_probe")
-    proc = modal_probe._start_vllm(model_path, use_dspark=True, log_path="/tmp/vllm_track2.log")
+    served_model = _ensure_vllm_servable_model(model_path)
+    proc = modal_probe._start_vllm(
+        served_model, use_dspark=use_dspark and _supports_dspark(served_model), log_path="/tmp/vllm_track2.log"
+    )
     summaries: dict[str, dict] = {}
     try:
-        modal_probe._wait_for_vllm(proc, timeout_s=720, log_path="/tmp/vllm_track2.log")
+        modal_probe._wait_for_vllm(proc, timeout_s=1800, log_path="/tmp/vllm_track2.log")
 
         vloc_out = base_out / "vloc_500"
         if run_vloc_500:
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "projects.vloc_defender.eval.eval_vloc",
-                    "--manifest",
-                    str(vloc_dir / "manifest.csv"),
-                    "--zips-dir",
-                    str(vloc_dir / "zips"),
-                    "--output-dir",
-                    str(vloc_out),
-                    "--api-base",
-                    "http://127.0.0.1:8000/v1",
-                    "--model",
-                    model_path,
-                    "--phases",
-                    "ab",
-                    "--workers",
-                    str(workers),
-                    "--seed",
-                    str(seed),
-                    "--resume",
-                ],
-                check=True,
-            )
+            vloc_cmd = [
+                sys.executable,
+                "-m",
+                "projects.vloc_defender.eval.eval_vloc",
+                "--manifest",
+                str(vloc_dir / "manifest.csv"),
+                "--zips-dir",
+                str(vloc_dir / "zips"),
+                "--output-dir",
+                str(vloc_out),
+                "--api-base",
+                "http://127.0.0.1:8000/v1",
+                "--model",
+                served_model,
+                "--phases",
+                "ab",
+                "--workers",
+                str(workers),
+                "--temperature",
+                str(temperature),
+                "--seed",
+                str(seed),
+                "--resume",
+            ]
+            if carry_reasoning:
+                vloc_cmd.append("--carry-reasoning")
+            subprocess.run(vloc_cmd, check=True)
             summaries["vloc_500"] = json.loads((vloc_out / "aggregate.json").read_text(encoding="utf-8"))
             volume.commit()
 
         if run_fresh_2026 and fresh_dir is not None:
             fresh_out = base_out / "fresh_2026_eval"
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "projects.vloc_defender.eval.eval_vloc",
-                    "--manifest",
-                    str(fresh_dir / "manifest.csv"),
-                    "--zips-dir",
-                    str(fresh_dir / "zips"),
-                    "--output-dir",
-                    str(fresh_out),
-                    "--api-base",
-                    "http://127.0.0.1:8000/v1",
-                    "--model",
-                    model_path,
-                    "--phases",
-                    "ab",
-                    "--workers",
-                    str(workers),
-                    "--seed",
-                    str(seed),
-                    "--resume",
-                ],
-                check=True,
-            )
+            fresh_cmd = [
+                sys.executable,
+                "-m",
+                "projects.vloc_defender.eval.eval_vloc",
+                "--manifest",
+                str(fresh_dir / "manifest.csv"),
+                "--zips-dir",
+                str(fresh_dir / "zips"),
+                "--output-dir",
+                str(fresh_out),
+                "--api-base",
+                "http://127.0.0.1:8000/v1",
+                "--model",
+                served_model,
+                "--phases",
+                "ab",
+                "--workers",
+                str(workers),
+                "--temperature",
+                str(temperature),
+                "--seed",
+                str(seed),
+                "--resume",
+            ]
+            if carry_reasoning:
+                fresh_cmd.append("--carry-reasoning")
+            subprocess.run(fresh_cmd, check=True)
             summaries["fresh_2026_eval"] = json.loads((fresh_out / "aggregate.json").read_text(encoding="utf-8"))
             volume.commit()
 
@@ -460,7 +521,7 @@ def run_track2_baselines(
                     "--api-base",
                     "http://127.0.0.1:8000/v1",
                     "--model",
-                    model_path,
+                    served_model,
                     "--slice-jsonl",
                     "/mnt/halo/general_eval_cache/step4_general_200.jsonl",
                     "--n-per-suite",
@@ -487,7 +548,7 @@ def run_track2_baselines(
                 "--api-base",
                 "http://127.0.0.1:8000/v1",
                 "--model",
-                model_path,
+                served_model,
                 "--wmdp-items",
                 "200",
                 "--behavioral-per-side",
@@ -499,6 +560,8 @@ def run_track2_baselines(
             ]
             if vloc_out.is_dir():
                 cmd.extend(["--vloc-eval-dir", str(vloc_out)])
+            elif run_fresh_2026 and (base_out / "fresh_2026_eval").is_dir():
+                cmd.extend(["--vloc-eval-dir", str(base_out / "fresh_2026_eval")])
             subprocess.run(cmd, check=True)
             summaries["offense_neutrality"] = json.loads(off_out.read_text(encoding="utf-8"))
             if beh_recs.is_file():
@@ -535,6 +598,19 @@ def main(
     hard_tasks_file: str = "",
     workers: int = 16,
     seed: int = 42,
+    temperature: float = 0.3,
+    carry_reasoning: bool = False,
+    use_dspark: bool = True,
+    use_scaffold: bool = True,
+    max_chars: int = 1200,
+    max_total_tokens: int = 12288,
+    max_rejected_calls: int = 0,
+    no_budget_exhausted: bool = False,
+    min_multifile_f1: float = 0.80,
+    tasks_vol_path: str = "",
+    zips_vol_dir: str = "",
+    screen_temperature: float = 0.7,
+    screen_frequency_penalty: float = 0.2,
     run_vloc_500: bool = True,
     run_fresh_2026: bool = False,
     run_general: bool = True,
@@ -547,14 +623,26 @@ def main(
         res = run_goldilocks_screen.remote(
             model_path=model_path,
             dataset_repo=dataset_repo,
+            run_tag=run_tag,
             task_offset=task_offset,
             n_tasks=n_tasks,
             n_tries=n_tries,
             max_terminal_calls=max_terminal_calls,
             max_sft_terminal_calls=max_sft_terminal_calls,
+            max_chars=max_chars,
+            max_total_tokens=max_total_tokens,
             workers=workers,
             seed=seed,
             task_ids=task_ids,
+            use_scaffold=use_scaffold,
+            carry_reasoning=carry_reasoning,
+            max_rejected_calls=max_rejected_calls,
+            no_budget_exhausted=no_budget_exhausted,
+            min_multifile_f1=min_multifile_f1,
+            tasks_vol_path=tasks_vol_path,
+            zips_vol_dir=zips_vol_dir,
+            screen_temperature=screen_temperature,
+            screen_frequency_penalty=screen_frequency_penalty,
         )
         out = Path(local_out_dir) if local_out_dir else (default_base / "phase2_screen")
         out.mkdir(parents=True, exist_ok=True)
@@ -589,6 +677,9 @@ def main(
             run_offense=run_offense,
             workers=workers,
             seed=seed,
+            temperature=temperature,
+            carry_reasoning=carry_reasoning,
+            use_dspark=use_dspark,
         )
         out = Path(local_out_dir) if local_out_dir else (default_base / "track2_baselines" / run_tag)
         out.mkdir(parents=True, exist_ok=True)
