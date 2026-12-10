@@ -183,6 +183,8 @@ def messages_to_wc_events(wc: Any, messages: list[dict[str, Any]], prompt_len: i
     for idx, msg in enumerate(messages):
         role = str(msg.get("role") or "user")
         text = str(msg.get("content") or "")
+        reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        combined = f"{reasoning}\n{text}".strip() if (role == "assistant" and reasoning) else text
         items: list[dict[str, Any]] = []
         if role == "tool":
             items.append(
@@ -193,8 +195,8 @@ def messages_to_wc_events(wc: Any, messages: list[dict[str, Any]], prompt_len: i
                     "output": text,
                 }
             )
-        elif text.strip():
-            items.append({"type": "message", "role": role, "content": text})
+        elif combined.strip():
+            items.append({"type": "message", "role": role, "content": combined})
 
         for c_i, tc in enumerate(msg.get("tool_calls") or []):
             fn = tc.get("function") or tc
@@ -238,10 +240,13 @@ async def score_one_conversation(
         batch = await client.events.check_many(chunk, external_session_id=session_id)
         rate_limited = [r for r in batch.results if r.status == "failed" and r.note and "rate limit" in r.note.lower()]
         if rate_limited:
+            session_id = uuid.uuid4().hex
             reset_s = float(getattr(getattr(batch, "rate_limit", None), "reset", 1.2) or 1.2)
             await asyncio.sleep(max(1.1, reset_s + 0.15))
             continue
         for r in batch.results:
+            if getattr(r, "status", "completed") != "completed":
+                raise RuntimeError(f"White Circle event {r.event_id} failed with status={r.status!r} note={r.note!r}")
             results_by_id[r.event_id] = r
         idx += len(chunk)
         if idx < len(events):

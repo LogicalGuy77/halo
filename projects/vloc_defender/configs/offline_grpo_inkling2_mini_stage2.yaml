@@ -1,0 +1,53 @@
+model_name_or_path: WhiteCircleHalo/inkling2-mini-vloc-sft-v8-clean
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.(?:[6-9]|1[0-9])\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+merge_expert_lora_on_save: false
+
+dataset:
+  - /tmp/stage2_offline_grpo.jsonl
+tools_field: tools
+dataset_num_proc: 8
+generate_eval_examples: false
+remove_unused_columns: false
+dataloader_drop_last: true
+
+advantage_method: z_norm
+best_completion_emphasis: 0.0
+drop_degenerate_groups: true
+loss_type: dapo
+policy_gradient_formulation: prob_weighted
+initial_min_log_prob: -0.35
+min_log_prob: -2.5
+kl_beta: 0.03
+use_chunked_grpo_logprobs: true
+
+max_prompt_length: 15360
+max_completion_length: 2048
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 18
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+learning_rate: 4.0e-05
+weight_decay: 0.01
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 4
+num_train_epochs: 1.0
+max_grad_norm: 1.0
+seed: 42
+
+output_dir: /tmp/hf_grpo/inkling2-mini-stage2
+save_strategy: steps
+save_steps: 15
+save_total_limit: 3
+save_only_model: true
+logging_steps: 1
+report_to: none

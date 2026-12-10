@@ -1,0 +1,30 @@
+model_name: inkling2-mini-vloc-vllm
+base_image:
+  image: vllm/vllm-openai:inkling-2-mini
+docker_server:
+  start_command: >-
+    sh -c "export HF_TOKEN=$(cat /secrets/hf_access_token) &&
+    vllm serve ${MODEL_ID}
+    --host 0.0.0.0 --port 8000
+    --reasoning-parser inkling
+    --tool-call-parser inkling
+    --enable-auto-tool-choice
+    --max-model-len 32768
+    --speculative-config '{\"method\":\"dspark\",\"num_speculative_tokens\":7,\"draft_sample_method\":\"probabilistic\"}'"
+  readiness_endpoint: /health
+  liveness_endpoint: /health
+  predict_endpoint: /v1/chat/completions
+  server_port: 8000
+environment_variables:
+  MODEL_ID: WhiteCircleHalo/inkling2-mini-vloc-sft-v8-clean
+  HF_XET_HIGH_PERFORMANCE: "1"
+secrets:
+  hf_access_token: null
+resources:
+  accelerator: B200
+  cpu: "16"
+  memory: 128Gi
+  use_gpu: true
+runtime:
+  predict_concurrency: 32
+  enable_debug_logs: false
