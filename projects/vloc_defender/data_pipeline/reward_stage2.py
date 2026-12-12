@@ -63,10 +63,30 @@ def score_phase_a_grpo(
     return round(max(0.0, min(1.0, base)), 4)
 
 
+def score_phase_a_search(
+    file_f1_value: float,
+    *,
+    gt_read: bool,
+    gt_dir: bool,
+    explicit_clear: bool,
+    completed: bool,
+    has_loop: bool,
+) -> float:
+    search = 0.45 if gt_read else (0.15 if gt_dir else 0.0)
+    if not completed:
+        verdict = 0.0
+    elif explicit_clear:
+        verdict = -0.35 if gt_read else 0.0
+    else:
+        verdict = 0.55 * max(0.0, min(1.0, file_f1_value))
+    loop_pen = 0.10 if has_loop else 0.0
+    return round(max(-0.35, min(1.0, search + verdict - loop_pen)), 4)
+
+
 def score_phase_a_abstain(inspected_files: set[str], ground_truth: list[str]) -> float:
     norm_gt = {normalize_repo_path(p) for p in ground_truth if p.strip()}
     norm_insp = {normalize_repo_path(p) for p in inspected_files if p.strip()}
-    return -0.25 if (norm_gt & norm_insp) else -0.15
+    return -0.35 if (norm_gt & norm_insp) else -0.20
 
 
 def score_tier1_search_pivot(

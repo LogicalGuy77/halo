@@ -1,0 +1,51 @@
+model_name_or_path: WhiteCircleHalo/inkling2-mini-vloc-grpo-r2
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.(?:[6-9]|1[0-9])\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+merge_expert_lora_on_save: false
+
+dataset:
+  - /tmp/sdpo_r1_balanced_120.jsonl
+conversation_field: messages
+tools_field: tools
+sdpg_answer_field: answer
+dataset_num_proc: 8
+
+sdpg_loss: reverse_kl
+sdpg_beta_base: 1.0
+sdpg_beta_warmup_steps: 4
+sdpg_beta_decay_steps: 6
+opd_exclude_eos: true
+reference_kl_coef: 0.0
+use_chunked_distillation_loss: true
+
+train_on_completions_only: true
+assistant_message_template: "<|message_model|>"
+max_length: 18432
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+learning_rate: 2.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 3
+num_train_epochs: 2.0
+max_grad_norm: 1.0
+seed: 42
+
+output_dir: /tmp/hf_sdpo/inkling2-mini-sdpo-r1
+save_strategy: steps
+save_steps: 15
+save_total_limit: 3
+save_only_model: true
+logging_steps: 1
+report_to: none

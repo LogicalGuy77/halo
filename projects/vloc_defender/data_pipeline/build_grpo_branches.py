@@ -585,10 +585,17 @@ def _build_anchor_group(
 
     info["raw_rewards"] = rewards
     info["actions"] = actions
-    if not is_viable_group(rewards):
+    if not is_viable_group(rewards) or (max(rewards) - min(rewards)) < 0.15:
         info["drop"] = "all_tied"
         return None, info
-    if not has_real_contrast(phase, tier, actions, rewards):
+    call_sigs = {
+        (
+            (c[0].get("tool_calls") or [{}])[0].get("function", {}).get("name", "NO_TOOL"),
+            (c[0].get("tool_calls") or [{}])[0].get("function", {}).get("arguments", ""),
+        )
+        for c in completions
+    }
+    if len(call_sigs) < 2 or not has_real_contrast(phase, tier, actions, rewards):
         info["drop"] = "no_real_contrast"
         return None, info
 

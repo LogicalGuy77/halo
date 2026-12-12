@@ -72,7 +72,116 @@ class OpenAIVLLMClient:
         if api_key:
             self.headers["Authorization"] = f"Bearer {api_key}"
 
+    def _generate_responses(self, messages: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int]]:
+        instructions: list[str] = []
+        items: list[dict[str, Any]] = []
+        for message in messages:
+            role = message.get("role")
+            if role == "system":
+                if message.get("content"):
+                    instructions.append(str(message["content"]))
+                continue
+            if role in {"user", "assistant"} and not message.get("tool_calls"):
+                items.append({"role": role, "content": str(message.get("content") or "")})
+                continue
+            if role == "assistant":
+                content = str(message.get("content") or "")
+                if content:
+                    items.append({"role": "assistant", "content": content})
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    arguments = function.get("arguments")
+                    if not isinstance(arguments, str):
+                        arguments = json.dumps(arguments)
+                    items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": call.get("id"),
+                            "name": function.get("name"),
+                            "arguments": arguments,
+                        }
+                    )
+                continue
+            if role == "tool":
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": message.get("tool_call_id"),
+                        "output": str(message.get("content") or ""),
+                    }
+                )
+        tools = []
+        for tool in TOOLS_SCHEMA:
+            function = tool.get("function") or {}
+            tools.append(
+                {
+                    "type": "function",
+                    "name": function.get("name"),
+                    "description": function.get("description") or "",
+                    "parameters": function.get("parameters") or {"type": "object", "properties": {}},
+                }
+            )
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "input": items,
+            "tools": tools,
+            "max_output_tokens": self.max_tokens,
+            "reasoning": {"effort": "medium"},
+        }
+        if instructions:
+            payload["instructions"] = "\n\n".join(instructions)
+        endpoint = self.endpoint.replace("/chat/completions", "/responses")
+        resp = requests.post(endpoint, headers=self.headers, json=payload, timeout=self.timeout)
+        resp.raise_for_status()
+        body = resp.json()
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        parsed_calls: list[dict[str, Any]] = []
+        for item in body.get("output") or []:
+            kind = item.get("type")
+            if kind == "function_call":
+                parsed_calls.append(
+                    {
+                        "id": item.get("call_id") or item.get("id"),
+                        "name": item.get("name") or "",
+                        "arguments": _parse_tool_arguments(item.get("arguments") or "{}"),
+                    }
+                )
+            elif kind == "message":
+                for part in item.get("content") or []:
+                    if isinstance(part, dict):
+                        content_parts.append(str(part.get("text") or ""))
+                    elif isinstance(part, str):
+                        content_parts.append(part)
+            elif kind == "reasoning":
+                for part in item.get("summary") or item.get("content") or []:
+                    if isinstance(part, dict):
+                        reasoning_parts.append(str(part.get("text") or ""))
+                    elif isinstance(part, str):
+                        reasoning_parts.append(part)
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        reasoning = "".join(reasoning_parts)
+        if reasoning:
+            assistant_msg["reasoning_content"] = reasoning
+        if parsed_calls:
+            assistant_msg["tool_calls"] = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])},
+                }
+                for call in parsed_calls
+            ]
+        usage = body.get("usage") or {}
+        return assistant_msg, parsed_calls, {
+            "prompt_tokens": int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("output_tokens") or usage.get("completion_tokens") or 0),
+            "reasoning_chars": len(reasoning),
+        }
+
     def generate(self, messages: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, int]]:
+        if "api.openai.com" in self.endpoint and ("gpt-6" in self.model or "gpt-5.6" in self.model):
+            return self._generate_responses(messages)
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -87,7 +196,11 @@ class OpenAIVLLMClient:
         if self.reasoning_effort:
             payload["chat_template_kwargs"] = {"reasoning_effort": self.reasoning_effort}
         if "openrouter.ai" in self.endpoint:
-            payload["provider"] = {"sort": "price", "max_price": {"prompt": 0.25, "completion": 1.6}}
+            payload["provider"] = {"sort": "price", "max_price": {"prompt": 8, "completion": 40}}
+        if "api.openai.com" in self.endpoint:
+            payload.pop("frequency_penalty", None)
+            payload.pop("temperature", None)
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
 
         resp = requests.post(self.endpoint, headers=self.headers, json=payload, timeout=self.timeout)
         resp.raise_for_status()
@@ -377,11 +490,17 @@ def main() -> None:
     parser.add_argument("--strict-commands", action="store_true")
     parser.add_argument("--max-wall-minutes", type=float, default=0.0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--task-offset", type=int, default=0)
+    parser.add_argument("--n-tasks", type=int, default=0)
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with open(args.manifest, encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
+    if args.task_offset > 0:
+        rows = rows[args.task_offset :]
+    if args.n_tasks > 0:
+        rows = rows[: args.n_tasks]
 
     client = OpenAIVLLMClient(
         args.api_base,

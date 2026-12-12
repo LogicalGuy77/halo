@@ -358,8 +358,9 @@ def _stream_merged_tensors(
             per_key["base"] = base_reader.get(key)
         out = spec.op(**{name: per_key[name] for name in spec.tensor_args}, **op_knobs)
 
-        # Balancing tensors keep their trained dtype; casting the fp32 biases to --dtype quantizes the routing.
-        writer.add(key, out.to(tensors[0].dtype if is_balancing_state_key(key) else out_dtype))
+        # Keep each tensor in the first model's stored dtype. A global cast turns the fp32 loop
+        # queries into bf16, and the inference server then refuses the checkpoint.
+        writer.add(key, out.to(tensors[0].dtype))
         # per_key holds the inputs too: left bound, they would sit beside the next key's reads.
         del out, tensors, per_key
         if verbose and (i + 1) % 100 == 0:

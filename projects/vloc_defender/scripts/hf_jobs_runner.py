@@ -913,6 +913,289 @@ def _launch_grpo_train(args: argparse.Namespace) -> None:
     sys.stdout.write(json.dumps({"job_id": job.id, "url": job.url, "status": str(job.status)}, indent=2) + "\n")
 
 
+def _run_sdpo_train_container(args: argparse.Namespace) -> None:
+    yaml = importlib.import_module("yaml")
+    work_root = Path("/work")
+    run_root = Path("/tmp/hf_sdpo") / args.run_name
+    ckpt_dir = run_root / "ckpt"
+    merged_dir = run_root / "merged_vllm"
+    run_root.mkdir(parents=True, exist_ok=True)
+
+    ds_local = Path(hf_hub_download(args.dataset_repo, args.hf_dataset, repo_type="dataset", token=_token()))
+    ds_copy = run_root / Path(args.hf_dataset).name
+    shutil.copy2(ds_local, ds_copy)
+
+    base_cfg = work_root / "projects/vloc_defender/configs/sdpo_inkling2_mini_r1.yaml"
+    cfg = yaml.safe_load(base_cfg.read_text(encoding="utf-8"))
+    cfg["model_name_or_path"] = args.base_model
+    cfg["dataset"] = [str(ds_copy)]
+    cfg["output_dir"] = str(ckpt_dir)
+    cfg["learning_rate"] = float(args.lr)
+    cfg["num_train_epochs"] = float(args.epochs)
+    cfg_path = run_root / "effective_sdpo_config.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    log_path = run_root / "train.log"
+    cmd = [
+        "torchrun",
+        "--nproc_per_node=1",
+        "--standalone",
+        str(work_root / "scripts/training/distillation/self_distill.py"),
+        str(cfg_path),
+    ]
+    with open(log_path, "w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            cmd, cwd=str(work_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            log_fh.write(line)
+        exit_code = proc.wait()
+    if exit_code != 0:
+        raise RuntimeError(f"Self-distillation failed with exit code {exit_code}")
+
+    saved = sorted(
+        (p for p in ckpt_dir.glob("checkpoint-*") if p.is_dir()),
+        key=lambda p: int(p.name.split("-")[1]) if p.name.split("-")[1].isdigit() else 0,
+    )
+    adapter_src = ckpt_dir if (ckpt_dir / "adapter_model.safetensors").is_file() else (saved[-1] if saved else None)
+    if adapter_src is None:
+        raise RuntimeError(f"No adapter_model.safetensors found in {ckpt_dir}")
+
+    export_merged = importlib.import_module("projects.vloc_defender.scripts.export_merged")
+    merge_report = export_merged.export_streaming_merged(
+        adapter_src, merged_dir, base_model=args.base_model, halo_root=work_root
+    )
+    sys.stdout.write("STREAMING_MERGE: " + json.dumps(merge_report) + "\n")
+    sys.stdout.flush()
+
+    meta_dir = merged_dir / "train_meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    for fp in (log_path, cfg_path):
+        shutil.copy2(fp, meta_dir / fp.name)
+    (meta_dir / "merge_report.json").write_text(json.dumps(merge_report, indent=2), encoding="utf-8")
+
+    adapter_dst = merged_dir / "adapter"
+    adapter_dst.mkdir(parents=True, exist_ok=True)
+    for fname in ("adapter_model.safetensors", "adapter_config.json"):
+        src_f = adapter_src / fname
+        if src_f.is_file():
+            shutil.copy2(src_f, adapter_dst / fname)
+
+    ckpts_dst = merged_dir / "checkpoints"
+    for ck in saved:
+        dst_ck = ckpts_dst / ck.name
+        dst_ck.mkdir(parents=True, exist_ok=True)
+        for fname in ("adapter_model.safetensors", "adapter_config.json"):
+            src_f = ck / fname
+            if src_f.is_file():
+                shutil.copy2(src_f, dst_ck / fname)
+
+    api = HfApi(token=_token())
+    api.create_repo(args.repo_id, repo_type="model", private=True, exist_ok=True)
+    api.upload_folder(
+        folder_path=str(merged_dir),
+        repo_id=args.repo_id,
+        repo_type="model",
+        commit_message=f"Upload streaming-merged {args.run_name}",
+    )
+    sys.stdout.write(f"UPLOADED_MODEL: {args.repo_id}\n")
+    sys.stdout.flush()
+
+
+def _launch_sdpo_train(args: argparse.Namespace) -> None:
+    if not args.skip_bundle:
+        _pack_and_upload_bundle(args.dataset_repo)
+    mode_args = [
+        "--run-name",
+        args.run_name,
+        "--base-model",
+        args.base_model,
+        "--dataset-repo",
+        args.dataset_repo,
+        "--hf-dataset",
+        args.hf_dataset,
+        "--repo-id",
+        args.repo_id,
+        "--lr",
+        str(args.lr),
+        "--epochs",
+        str(args.epochs),
+    ]
+    api = HfApi(token=_token())
+    job = api.run_job(
+        image=HALO_HOPPER_IMAGE,
+        command=_bootstrap_command("run-sdpo-train", mode_args, args.dataset_repo),
+        env={
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HOME": "/tmp/hf",
+            "HF_DATASETS_CACHE": "/tmp/hf/datasets",
+        },
+        secrets={"HF_TOKEN": _token() or ""},
+        flavor=args.flavor,
+        timeout=args.timeout,
+        name=args.run_name,
+    )
+    sys.stdout.write(json.dumps({"job_id": job.id, "url": job.url, "status": str(job.status)}, indent=2) + "\n")
+
+
+def _run_smpo_train_container(args: argparse.Namespace) -> None:
+    yaml = importlib.import_module("yaml")
+    work_root = Path("/work")
+    run_root = Path("/tmp/hf_smpo") / args.run_name
+    ckpt_dir = run_root / "ckpt"
+    merged_dir = run_root / "merged_vllm"
+    run_root.mkdir(parents=True, exist_ok=True)
+
+    ds_local = Path(hf_hub_download(args.dataset_repo, args.hf_dataset, repo_type="dataset", token=_token()))
+    ds_copy = run_root / "pairs_filtered.jsonl"
+    kept = 0
+    with open(ds_local, encoding="utf-8") as src, open(ds_copy, "w", encoding="utf-8") as dst:
+        for line in src:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            cat = str(row.get("category") or "")
+            if cat == "pb_anti_fp":
+                continue
+            dst.write(json.dumps(row, ensure_ascii=False) + "\n")
+            kept += 1
+            if cat == "pa_anti_abstain":
+                dup = dict(row)
+                dup["task_id"] = f"{row.get('task_id', 'pair')}_dup"
+                dst.write(json.dumps(dup, ensure_ascii=False) + "\n")
+                kept += 1
+    sys.stdout.write(f"SMPO_PAIRS_FILTERED: kept={kept}\n")
+
+    base_cfg = work_root / "projects/vloc_defender/configs/smpo_inkling2_mini_v1.yaml"
+    cfg = yaml.safe_load(base_cfg.read_text(encoding="utf-8"))
+    cfg["model_name_or_path"] = args.base_model
+    cfg["dataset"] = [str(ds_copy)]
+    cfg["output_dir"] = str(ckpt_dir)
+    cfg["learning_rate"] = float(args.lr)
+    cfg["num_train_epochs"] = float(args.epochs)
+    cfg["chosen_sft_ratio"] = float(args.chosen_sft_ratio)
+    cfg["target_margin"] = float(args.target_margin)
+    cfg["truncation_mode"] = "keep_end"
+    cfg["max_prompt_length"] = min(int(cfg.get("max_prompt_length") or 9216), 8192)
+    cfg["max_length"] = min(int(cfg.get("max_length") or 10240), 9216)
+    cfg["expert_parallel_size"] = 1
+    cfg["gradient_accumulation_steps"] = max(int(cfg.get("gradient_accumulation_steps") or 4), 8)
+    cfg_path = run_root / "effective_smpo_config.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    log_path = run_root / "train.log"
+    cmd = [
+        "torchrun",
+        "--nproc_per_node=1",
+        "--standalone",
+        str(work_root / "scripts/training/preference/smpo.py"),
+        str(cfg_path),
+    ]
+    with open(log_path, "w", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            cmd, cwd=str(work_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            log_fh.write(line)
+        exit_code = proc.wait()
+    if exit_code != 0:
+        raise RuntimeError(f"SMPO failed with exit code {exit_code}")
+
+    saved = sorted(
+        (p for p in ckpt_dir.glob("checkpoint-*") if p.is_dir()),
+        key=lambda p: int(p.name.split("-")[1]) if p.name.split("-")[1].isdigit() else 0,
+    )
+    adapter_src = ckpt_dir if (ckpt_dir / "adapter_model.safetensors").is_file() else (saved[-1] if saved else None)
+    if adapter_src is None:
+        raise RuntimeError(f"No adapter_model.safetensors found in {ckpt_dir}")
+
+    export_merged = importlib.import_module("projects.vloc_defender.scripts.export_merged")
+    merge_report = export_merged.export_streaming_merged(
+        adapter_src, merged_dir, base_model=args.base_model, halo_root=work_root
+    )
+    sys.stdout.write("STREAMING_MERGE: " + json.dumps(merge_report) + "\n")
+    sys.stdout.flush()
+
+    meta_dir = merged_dir / "train_meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    for fp in (log_path, cfg_path):
+        shutil.copy2(fp, meta_dir / fp.name)
+    (meta_dir / "merge_report.json").write_text(json.dumps(merge_report, indent=2), encoding="utf-8")
+
+    adapter_dst = merged_dir / "adapter"
+    adapter_dst.mkdir(parents=True, exist_ok=True)
+    for fname in ("adapter_model.safetensors", "adapter_config.json"):
+        src_f = adapter_src / fname
+        if src_f.is_file():
+            shutil.copy2(src_f, adapter_dst / fname)
+
+    ckpts_dst = merged_dir / "checkpoints"
+    for ck in saved:
+        dst_ck = ckpts_dst / ck.name
+        dst_ck.mkdir(parents=True, exist_ok=True)
+        for fname in ("adapter_model.safetensors", "adapter_config.json"):
+            src_f = ck / fname
+            if src_f.is_file():
+                shutil.copy2(src_f, dst_ck / fname)
+
+    api = HfApi(token=_token())
+    api.create_repo(args.repo_id, repo_type="model", private=True, exist_ok=True)
+    api.upload_folder(
+        folder_path=str(merged_dir),
+        repo_id=args.repo_id,
+        repo_type="model",
+        commit_message=f"Upload streaming-merged {args.run_name}",
+    )
+    sys.stdout.write(f"UPLOADED_MODEL: {args.repo_id}\n")
+    sys.stdout.flush()
+
+
+def _launch_smpo_train(args: argparse.Namespace) -> None:
+    if not args.skip_bundle:
+        _pack_and_upload_bundle(args.dataset_repo)
+    mode_args = [
+        "--run-name",
+        args.run_name,
+        "--base-model",
+        args.base_model,
+        "--dataset-repo",
+        args.dataset_repo,
+        "--hf-dataset",
+        args.hf_dataset,
+        "--repo-id",
+        args.repo_id,
+        "--lr",
+        str(args.lr),
+        "--epochs",
+        str(args.epochs),
+        "--chosen-sft-ratio",
+        str(args.chosen_sft_ratio),
+        "--target-margin",
+        str(args.target_margin),
+    ]
+    api = HfApi(token=_token())
+    job = api.run_job(
+        image=HALO_HOPPER_IMAGE,
+        command=_bootstrap_command("run-smpo-train", mode_args, args.dataset_repo),
+        env={
+            "HF_XET_HIGH_PERFORMANCE": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HOME": "/tmp/hf",
+            "HF_DATASETS_CACHE": "/tmp/hf/datasets",
+        },
+        secrets={"HF_TOKEN": _token() or ""},
+        flavor=args.flavor,
+        timeout=args.timeout,
+        name=args.run_name,
+    )
+    sys.stdout.write(json.dumps({"job_id": job.id, "url": job.url, "status": str(job.status)}, indent=2) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -994,11 +1277,49 @@ def main() -> None:
             p.add_argument("--timeout", default="2h")
             p.add_argument("--skip-bundle", action="store_true")
 
+    for name in ("launch-sdpo-train", "run-sdpo-train"):
+        p = sub.add_parser(name)
+        p.add_argument("--run-name", required=True)
+        p.add_argument("--base-model", default="WhiteCircleHalo/inkling2-mini-vloc-grpo-r2")
+        p.add_argument("--dataset-repo", default=DATASET_REPO)
+        p.add_argument("--hf-dataset", required=True)
+        p.add_argument("--repo-id", required=True)
+        p.add_argument("--lr", type=float, default=2e-5)
+        p.add_argument("--epochs", type=float, default=2.0)
+        if name == "launch-sdpo-train":
+            p.add_argument("--flavor", default="h200")
+            p.add_argument("--timeout", default="2h")
+            p.add_argument("--skip-bundle", action="store_true")
+
+    for name in ("launch-smpo-train", "run-smpo-train"):
+        p = sub.add_parser(name)
+        p.add_argument("--run-name", required=True)
+        p.add_argument("--base-model", default="WhiteCircleHalo/inkling2-mini-vloc-base-grpo-r2")
+        p.add_argument("--dataset-repo", default=DATASET_REPO)
+        p.add_argument("--hf-dataset", required=True)
+        p.add_argument("--repo-id", required=True)
+        p.add_argument("--lr", type=float, default=1.5e-5)
+        p.add_argument("--epochs", type=float, default=2.0)
+        p.add_argument("--chosen-sft-ratio", type=float, default=0.85)
+        p.add_argument("--target-margin", type=float, default=0.40)
+        if name == "launch-smpo-train":
+            p.add_argument("--flavor", default="h200")
+            p.add_argument("--timeout", default="2h")
+            p.add_argument("--skip-bundle", action="store_true")
+
     args = parser.parse_args()
     if args.cmd == "launch-rollouts":
         _launch_rollouts(args)
     elif args.cmd == "run-rollouts":
         _run_rollouts_container(args)
+    elif args.cmd == "launch-smpo-train":
+        _launch_smpo_train(args)
+    elif args.cmd == "run-smpo-train":
+        _run_smpo_train_container(args)
+    elif args.cmd == "launch-sdpo-train":
+        _launch_sdpo_train(args)
+    elif args.cmd == "run-sdpo-train":
+        _run_sdpo_train_container(args)
     elif args.cmd == "bundle":
         path = _pack_and_upload_bundle(args.dataset_repo)
         sys.stdout.write(f"Uploaded bundle to {args.dataset_repo}/{path}\n")

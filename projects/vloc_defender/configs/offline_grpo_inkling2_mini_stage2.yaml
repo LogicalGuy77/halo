@@ -1,12 +1,12 @@
-model_name_or_path: WhiteCircleHalo/inkling2-mini-vloc-sft-v8-clean
+model_name_or_path: thinkingmachines/Inkling-2-Mini
 pad_token: "<|endoftext|>"
 moe_balancing: none
 
 use_peft: true
-lora_r: 16
-lora_alpha: 32
+lora_r: 32
+lora_alpha: 64
 lora_dropout: 0.0
-lora_target_modules: '.*language_model\.layers\.(?:[6-9]|1[0-9])\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
 merge_expert_lora_on_save: false
 
 dataset:
@@ -24,7 +24,7 @@ loss_type: dapo
 policy_gradient_formulation: prob_weighted
 initial_min_log_prob: -0.35
 min_log_prob: -2.5
-kl_beta: 0.03
+kl_beta: 0.015
 use_chunked_grpo_logprobs: true
 
 max_prompt_length: 15360
@@ -36,7 +36,7 @@ gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: true
 
-learning_rate: 4.0e-05
+learning_rate: 6.0e-05
 weight_decay: 0.01
 lr_scheduler_type: constant_with_warmup
 warmup_steps: 4
@@ -46,7 +46,7 @@ seed: 42
 
 output_dir: /tmp/hf_grpo/inkling2-mini-stage2
 save_strategy: steps
-save_steps: 15
+save_steps: 25
 save_total_limit: 3
 save_only_model: true
 logging_steps: 1

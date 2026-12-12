@@ -209,6 +209,10 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor
+    if __import__("os").environ.get("HALO_SMOKE_DECODE") == "1":
+        from projects.vloc_defender.scripts.grpo_smoke_decode import assert_dataloader_pair
+
+        assert_dataloader_pair(trainer, tokenizer, args)
     run_trainer(trainer, context, method_name="Offline GRPO")
 
 

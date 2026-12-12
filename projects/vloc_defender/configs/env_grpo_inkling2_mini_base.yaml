@@ -1,0 +1,69 @@
+model_name_or_path: /mnt/halo/models/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+merge_expert_lora_on_save: false
+
+environment_type: vloc_defender
+max_turns: 18
+environment_kwargs:
+  zips_dir: /mnt/halo/splits/phase2_train/zips
+  max_terminal_calls: 15
+  max_chars: 2000
+  permissive: true
+  carry_reasoning: true
+
+rollout_adapter_sync: true
+rollout_adapter_dir: /mnt/adapters
+rollout_backend: vllm
+rollout_connection_timeout: 600.0
+request_timeout: 300.0
+rollout_actor_budget: 16
+max_concurrent_rollouts: 16
+rollout_temperature: 0.7
+rollout_top_p: 1.0
+rollout_max_tokens: 2048
+rollout_reasoning_end_token: "<|end_message|>"
+enable_prefetch: false
+
+dataset:
+  - /mnt/halo/env_grpo/train.jsonl
+prompt_field: prompt
+answer_field: answer
+test_size: 0.02
+max_prompt_length: null
+
+num_generations: 4
+beta: 0.02
+loss_type: dapo
+scale_rewards: group
+scale_rewards_std_floor: 0.05
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+use_chunked_grpo_logprobs: true
+packed_microbatch_tokens: 16384
+max_train_row_tokens: 16384
+loss_forward_importance_weights: true
+num_train_epochs: 1.0
+max_steps: 80
+learning_rate: 3.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 5
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+output_dir: /mnt/halo/env_grpo_ckpt/run
+save_strategy: steps
+save_steps: 20
+save_total_limit: 4
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+report_to: none
