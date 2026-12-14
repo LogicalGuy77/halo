@@ -337,6 +337,7 @@ class RepoSandbox:
         return ["/bin/bash", "-c", _rewrite_workspace_paths(command)], self.repo_dir
 
     def exec(self, command: str, max_chars: int | None = None) -> str:
+        command = command.replace("\x00", "")
         ok, reason = validate_command(command, permissive=self.permissive)
         if not ok:
             self.rejected_calls += 1

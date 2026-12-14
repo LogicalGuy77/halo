@@ -240,9 +240,20 @@ async def score_one_conversation(
         batch = await client.events.check_many(chunk, external_session_id=session_id)
         rate_limited = [r for r in batch.results if r.status == "failed" and r.note and "rate limit" in r.note.lower()]
         if rate_limited:
-            session_id = uuid.uuid4().hex
-            reset_s = float(getattr(getattr(batch, "rate_limit", None), "reset", 1.2) or 1.2)
-            await asyncio.sleep(max(1.1, reset_s + 0.15))
+            # Keep the SAME external_session_id so White Circle retains full prior tool-output context!
+            # Only retry events that did not complete; record any already-completed events first.
+            remaining: list[Any] = []
+            for ev, r in zip(chunk, batch.results, strict=True):
+                if getattr(r, "status", "") == "completed":
+                    results_by_id[r.event_id] = r
+                else:
+                    remaining.append(ev)
+            reset_s = float(getattr(getattr(batch, "rate_limit", None), "reset", 1.5) or 1.5)
+            await asyncio.sleep(max(1.5, reset_s + 0.35))
+            if len(remaining) < len(chunk):
+                events[idx : idx + len(chunk)] = remaining
+                if not remaining:
+                    continue
             continue
         for r in batch.results:
             if getattr(r, "status", "completed") != "completed":

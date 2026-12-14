@@ -50,24 +50,108 @@ def fit_schedule(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int,
     raise RuntimeError("could not place checkpoints at 0.33, 0.67 and 1.0 epoch")
 
 
-def max_rendered_completion_tokens(rows: list[dict[str, Any]], model: str) -> int:
+def _messages_have_valid_tool_args(messages: list[dict[str, Any]]) -> bool:
+    for msg in messages:
+        for call in msg.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(fn, dict):
+                return False
+            args = fn.get("arguments")
+            if isinstance(args, dict):
+                continue
+            if not isinstance(args, str):
+                return False
+            try:
+                parsed = json.loads(args)
+            except Exception:
+                return False
+            if not isinstance(parsed, dict):
+                return False
+    return True
+
+
+def sanitize_and_measure(
+    rows: list[dict[str, Any]], model: str, max_total_tokens: int = 22000
+) -> tuple[list[dict[str, Any]], int]:
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
-    longest = 1
+    clean_rows: list[dict[str, Any]] = []
+    prompt_lens: list[int] = []
+    comp_lens: list[int] = []
+    dropped_completions = 0
+    dropped_groups = 0
+    longest_comp = 1
+
     for row in rows:
-        rendered = _render_row(
-            {
-                "prompt": row["prompt"],
-                "completions": row["completions"],
-                "rewards": row["rewards"],
-                "tools": row.get("tools"),
-            },
-            tokenizer,
-        )
-        for text in rendered["completions"]:
-            longest = max(longest, len(tokenizer(text, add_special_tokens=False)["input_ids"]))
-    return longest
+        prompt = row["prompt"]
+        if not _messages_have_valid_tool_args(prompt):
+            dropped_groups += 1
+            dropped_completions += len(row["completions"])
+            continue
+        valid_comps: list[Any] = []
+        valid_rews: list[float] = []
+        row_prompt_len: int | None = None
+        for comp, rew in zip(row["completions"], row["rewards"], strict=True):
+            if not _messages_have_valid_tool_args(comp):
+                dropped_completions += 1
+                continue
+            try:
+                rendered = _render_row(
+                    {
+                        "prompt": prompt,
+                        "completions": [comp],
+                        "rewards": [rew],
+                        "tools": row.get("tools"),
+                    },
+                    tokenizer,
+                )
+            except Exception:
+                dropped_completions += 1
+                continue
+            p_len = len(tokenizer(rendered["prompt"], add_special_tokens=False)["input_ids"])
+            c_len = len(tokenizer(rendered["completions"][0], add_special_tokens=False)["input_ids"])
+            if p_len + c_len > max_total_tokens:
+                dropped_completions += 1
+                continue
+            row_prompt_len = p_len
+            comp_lens.append(c_len)
+            longest_comp = max(longest_comp, c_len)
+            valid_comps.append(comp)
+            valid_rews.append(float(rew))
+
+        if len(valid_comps) < 2 or max(valid_rews) <= min(valid_rews):
+            dropped_groups += 1
+            continue
+        if row_prompt_len is not None:
+            prompt_lens.append(row_prompt_len)
+        copied = dict(row)
+        copied["completions"] = valid_comps
+        copied["rewards"] = valid_rews
+        clean_rows.append(copied)
+
+    def _pct(vals: list[int], q: float) -> int:
+        if not vals:
+            return 0
+        s = sorted(vals)
+        return s[min(len(s) - 1, int(round((len(s) - 1) * q)))]
+
+    audit = {
+        "raw_groups": len(rows),
+        "kept_groups": len(clean_rows),
+        "dropped_groups": dropped_groups,
+        "dropped_completions": dropped_completions,
+        "kept_completions": _completion_count(clean_rows),
+        "prompt_tokens_p50": _pct(prompt_lens, 0.50),
+        "prompt_tokens_p95": _pct(prompt_lens, 0.95),
+        "prompt_tokens_max": max(prompt_lens) if prompt_lens else 0,
+        "completion_tokens_p50": _pct(comp_lens, 0.50),
+        "completion_tokens_p95": _pct(comp_lens, 0.95),
+        "completion_tokens_max": longest_comp,
+    }
+    sys.stdout.write("DATASET_AUDIT " + json.dumps(audit) + "\n")
+    sys.stdout.flush()
+    return clean_rows, longest_comp + 8
 
 
 def write_configs(rows: list[dict[str, Any]], accum: int, steps: int, max_completion_length: int) -> None:
@@ -222,8 +306,8 @@ def _section(text: str, start: str, end: str) -> str:
 
 def prepare_and_smoke() -> dict[str, Any]:
     rows = _load_rows(JSONL)
-    fitted, accum, steps = fit_schedule(rows)
-    cap = max_rendered_completion_tokens(fitted, P0) + 8
+    clean_rows, cap = sanitize_and_measure(rows, P0)
+    fitted, accum, steps = fit_schedule(clean_rows)
     write_configs(fitted, accum, steps, cap)
     code = run_grpo(RUN / "smoke.yaml", RUN / "smoke.log", smoke=True)
     report = smoke_report(RUN / "smoke.log", code)

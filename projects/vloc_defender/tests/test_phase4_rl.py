@@ -1,6 +1,11 @@
 import unittest
 from collections import UserDict
 
+from projects.vloc_defender.data_pipeline.build_search_sft import (
+    parse_tool_arguments,
+    phase_a_search_sft_row,
+    relabel_found_file_row,
+)
 from projects.vloc_defender.data_pipeline.build_grpo_branches import (
     _extract_tier2_anchors,
     _for_template,
@@ -10,6 +15,12 @@ from projects.vloc_defender.data_pipeline.build_grpo_branches import (
     count_prompt_tokens,
     format_assistant_turn,
     normalize_prefix,
+)
+from projects.vloc_defender.data_pipeline.mine_sdpo_trajectories import (
+    build_sdpo_answer,
+    count_teacher_tokens,
+    is_clean_sdpo_trace,
+    trim_to_last_assistant,
 )
 from projects.vloc_defender.data_pipeline.reward_stage2 import (
     apply_efficiency_bonus,
@@ -21,6 +32,7 @@ from projects.vloc_defender.data_pipeline.reward_stage2 import (
     is_viable_group,
     score_phase_a_abstain,
     score_phase_a_grpo,
+    score_phase_a_search,
     score_phase_b_grpo,
     score_tier1_search_pivot,
     z_norm_advantages,
@@ -30,7 +42,7 @@ from projects.vloc_defender.data_pipeline.wc_screen import messages_to_wc_events
 
 class _FakeTokenizer:
     def apply_chat_template(self, messages, *, tools, add_generation_prompt, tokenize):
-        assert tools and add_generation_prompt and tokenize
+        assert tools and tokenize and isinstance(add_generation_prompt, bool)
         return UserDict({"input_ids": list(range(123)), "attention_mask": [1] * 123})
 
 
@@ -48,6 +60,54 @@ class TestPhase4RL(unittest.TestCase):
         self.assertFalse(has_repetition_loop("a0000" * 6 + " " + "x----" * 6))
         self.assertFalse(has_repetition_loop("Inspected src/auth.py lines 10-80 and confirmed parameterized query."))
 
+    def test_phase_a_search_sft_keeps_full_hit_trace(self) -> None:
+        trace = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "find it"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "terminal", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "1", "name": "terminal", "content": "src/a.py"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "2", "function": {"name": "submit_vulnerable_files", "arguments": "{}"}}]},
+        ]
+        hit = {
+            "alpha_id": "t1",
+            "phase": "a",
+            "ecosystem": "pip",
+            "finished": True,
+            "submitted_nothing": False,
+            "explicit_clear": False,
+            "refused": False,
+            "api_error": None,
+            "n_terminal_calls": 4,
+            "file_f1": 0.5,
+        }
+        row, reason = phase_a_search_sft_row(hit, trace, min_f1=0.5)
+        self.assertEqual(reason, "kept")
+        assert row is not None
+        self.assertEqual(len(row["messages"]), 5)
+        self.assertIn("terminal", row["tools"])
+        low = dict(hit, file_f1=0.49)
+        self.assertEqual(phase_a_search_sft_row(low, trace, min_f1=0.5)[1], "low_f1")
+        abstain = dict(hit, explicit_clear=True, submitted_nothing=True, file_f1=0.0)
+        self.assertEqual(phase_a_search_sft_row(abstain, trace, min_f1=0.5)[1], "abstain")
+        guess = dict(hit, n_terminal_calls=0)
+        self.assertEqual(phase_a_search_sft_row(guess, trace, min_f1=0.5)[1], "no_terminal")
+        self.assertEqual(parse_tool_arguments('{"command":"rg auth"}'), {"command": "rg auth"})
+        self.assertEqual(parse_tool_arguments('{"command":"rg auth'), {"command": "rg auth"})
+        self.assertIsNone(parse_tool_arguments("not-json"))
+        wrong = dict(hit, file_f1=0.0, inspected_source_files=["src/a.py"], ground_truth_files=["src/a.py"])
+        wrong_trace = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "terminal", "arguments": {"command": "cat src/a.py"}}}]},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "2", "function": {"name": "submit_no_vulnerability_found", "arguments": {}}}]},
+        ]
+        relabeled, why = relabel_found_file_row(wrong, wrong_trace, min_f1=0.5)
+        self.assertEqual(why, "kept")
+        assert relabeled is not None
+        submit = relabeled["messages"][1]["tool_calls"][0]["function"]
+        self.assertEqual(submit["name"], "submit_vulnerable_files")
+        self.assertEqual(submit["arguments"]["ranked_files"], ["src/a.py"])
+        self.assertIn("src/a.py", relabeled["messages"][1]["reasoning_content"])
+        self.assertNotIn("no vulnerability", relabeled["messages"][1]["reasoning_content"].lower())
+
     def test_phase_a_gates_abstain_and_tier1_shaping(self) -> None:
         r_ok = score_phase_a_grpo(["src/a.py"], ["src/a.py"], {"src/a.py", "src/b.py"})
         self.assertEqual(r_ok, 1.0)
@@ -61,8 +121,18 @@ class TestPhase4RL(unittest.TestCase):
         r_shotgun = score_phase_a_grpo(shotgun_files, ["src/f0.py"], set(shotgun_files))
         self.assertLess(r_shotgun, 0.20)
 
-        self.assertEqual(score_phase_a_abstain({"src/a.py"}, ["src/a.py"]), -0.25)
-        self.assertEqual(score_phase_a_abstain({"src/other.py"}, ["src/a.py"]), -0.15)
+        hit = score_phase_a_search(1.0, gt_read=True, gt_dir=True, explicit_clear=False, completed=True, has_loop=False)
+        wrong = score_phase_a_search(0.0, gt_read=True, gt_dir=True, explicit_clear=False, completed=True, has_loop=False)
+        abstain = score_phase_a_search(0.0, gt_read=True, gt_dir=True, explicit_clear=True, completed=True, has_loop=False)
+        missed = score_phase_a_search(0.0, gt_read=False, gt_dir=False, explicit_clear=True, completed=True, has_loop=False)
+        self.assertEqual(hit, 1.0)
+        self.assertGreater(hit, wrong)
+        self.assertGreater(wrong, abstain)
+        self.assertGreater(abstain, missed)
+        self.assertEqual(missed, 0.0)
+
+        self.assertEqual(score_phase_a_abstain({"src/a.py"}, ["src/a.py"]), -0.35)
+        self.assertEqual(score_phase_a_abstain({"src/other.py"}, ["src/a.py"]), -0.20)
 
         r_t1_miss = score_tier1_search_pivot([], ["pkg/auth/login.go"], {"other/main.go"})
         r_t1_dir = score_tier1_search_pivot([], ["pkg/auth/login.go"], {"pkg/auth/util.go"})
@@ -187,6 +257,32 @@ class TestPhase4RL(unittest.TestCase):
         ]
         self.assertTrue(_prefix_passes_phase_b_fix_check(pb_prefix, ["src/fix.py"]))
         self.assertFalse(_prefix_passes_phase_b_fix_check(pb_prefix, ["src/other.py"]))
+
+    def test_sdpo_mining_helpers(self) -> None:
+        tcs = canonicalize_tool_calls([{"function": {"name": "terminal", "arguments": {"command": "ls"}}}])
+        raw_trace = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "reasoning": "step1", "content": "", "tool_calls": tcs},
+            {"role": "tool", "name": "terminal", "content": "Submitted 1 file(s)."},
+        ]
+        trimmed = trim_to_last_assistant(raw_trace)
+        self.assertEqual(len(trimmed), 3)
+        self.assertEqual(trimmed[-1]["role"], "assistant")
+        ok, reason = is_clean_sdpo_trace(trimmed)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+        bad_multi_user = trimmed + [{"role": "user", "content": "nudge"}, trimmed[-1]]
+        ok2, reason2 = is_clean_sdpo_trace(bad_multi_user)
+        self.assertFalse(ok2)
+        self.assertEqual(reason2, "multiple_user_turns")
+
+        ans_a = build_sdpo_answer("a", ["src/auth.go"])
+        ans_b = build_sdpo_answer("b", ["src/auth.go"])
+        self.assertIn("src/auth.go", ans_a)
+        self.assertIn("patched", ans_b)
+        self.assertEqual(count_teacher_tokens(_FakeTokenizer(), trimmed, ans_a), 123)
 
 
 if __name__ == "__main__":

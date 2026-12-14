@@ -371,22 +371,50 @@ def main() -> None:
                             bonus_jobs.append((alpha_id, "a", row, gt, hunks, trace[: point + 1]))
         return keep_group("a", completions, rewards, prompt, alpha_id, "turn0")
 
+    partial_path = args.out.with_name(args.out.stem + "_partial.jsonl")
+    prior: list[dict[str, Any]] = []
+    done: set[tuple[str, str, str]] = set()
+    if partial_path.is_file():
+        for line in partial_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            prior.append(row)
+            done.add((row["alpha_id"], row["phase"], row["kind"]))
+    print(f"RESUME_KEPT {len(prior)}", flush=True)
+    type1_jobs = [job for job in type1_jobs if (job[0], job[1], "post_read") not in done]
+    type2_jobs = [job for job in type2_jobs if (job[1], "a", "turn0") not in done]
+    write_lock = threading.Lock()
+    partial_handle = partial_path.open("a", encoding="utf-8")
+    kept_n = len(prior)
+
     def collect(jobs: list, fn) -> list[dict[str, Any]]:
+        nonlocal kept_n
         found = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = [pool.submit(fn, job) for job in jobs]
             for fut in as_completed(futures):
-                row = fut.result()
-                if row is not None:
-                    found.append(row)
-                    if len(found) % 20 == 0:
-                        print(f"KEPT_GROUPS {len(found)}", flush=True)
+                try:
+                    row = fut.result()
+                except Exception as exc:
+                    print(f"JOB_FAIL {type(exc).__name__}: {exc}", flush=True)
+                    continue
+                if row is None:
+                    continue
+                with write_lock:
+                    partial_handle.write(json.dumps(row) + "\n")
+                    partial_handle.flush()
+                    kept_n += 1
+                    if kept_n % 20 == 0:
+                        print(f"KEPT_GROUPS {kept_n}", flush=True)
+                found.append(row)
         return found
 
-    groups = collect(type1_jobs, run_type1) + collect(type2_jobs, run_type2)
+    groups = prior + collect(type1_jobs, run_type1) + collect(type2_jobs, run_type2)
     if bonus_jobs:
         print(f"BONUS_TYPE1 {len(bonus_jobs)}", flush=True)
         groups.extend(collect(bonus_jobs, run_type1))
+    partial_handle.close()
 
     def downsample(rows_in: list[dict[str, Any]], target: int, rng: random.Random) -> list[dict[str, Any]]:
         by_id: dict[str, list[dict[str, Any]]] = {}
